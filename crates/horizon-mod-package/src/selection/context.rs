@@ -7,6 +7,13 @@ use std::{
 
 /// The game's platform data policy, evaluated against the final process environment.
 pub fn data_dir_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    #[cfg(target_abi = "uwp")]
+    {
+        let _ = env;
+        if let Ok(cwd) = std::env::current_dir() {
+            return cwd;
+        }
+    }
     let path = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let home = path("HOME").or_else(|| path("USERPROFILE"));
     if cfg!(windows) {
@@ -102,6 +109,9 @@ impl LaunchArguments {
                     |(_, value)| value.map(OsStr::to_owned),
                 )
         };
+        #[cfg(target_abi = "uwp")]
+        let default_home = cwd.clone();
+        #[cfg(not(target_abi = "uwp"))]
         let default_home = data_dir_with(env).join("horizon");
         let args: Result<Vec<_>, _> = command
             .get_args()

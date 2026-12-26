@@ -295,6 +295,35 @@ pub(super) fn publish_new(path: &Path, write: impl FnOnce(&Path) -> Result<()>) 
     };
     let published = write(&temp).and_then(|()| match std::fs::hard_link(&temp, path) {
         Ok(()) => Ok(()),
+        #[cfg(target_abi = "uwp")]
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(mut dst) => {
+                    let mut src = std::fs::File::open(&temp)?;
+                    if let Err(copy_err) =
+                        std::io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all())
+                    {
+                        drop(dst);
+                        let _ = std::fs::remove_file(path);
+                        Err(copy_err.into())
+                    } else {
+                        Ok(())
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    log::warn!(
+                        "Horizon renderer: a mod's screenshot was not saved: {} already exists and was kept",
+                        path.display()
+                    );
+                    Err(format!("{} already exists", path.display()).into())
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             log::warn!(
                 "Horizon renderer: a mod's screenshot was not saved: {} already exists and was kept",

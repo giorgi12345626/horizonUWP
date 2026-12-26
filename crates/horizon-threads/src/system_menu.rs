@@ -3,13 +3,18 @@
 //! `DefWindowProc`, which opens the menu and steals the keyboard (sprint on Left Alt + jump).
 //! A window subclass swallows it.
 
+#[cfg(all(windows, not(target_abi = "uwp")))]
 use windows_sys::Win32::Foundation::HWND;
+#[cfg(all(windows, not(target_abi = "uwp")))]
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+#[cfg(all(windows, not(target_abi = "uwp")))]
 use windows_sys::Win32::UI::WindowsAndMessaging::{SC_KEYMENU, WM_SYSCOMMAND};
 
+#[cfg(all(windows, not(target_abi = "uwp")))]
 const SUBCLASS_ID: usize = 0x485a_4b4d;
 
 /// Swallows `SC_KEYMENU` on the window at `hwnd`; call it on the thread that owns the window.
+#[cfg(all(windows, not(target_abi = "uwp")))]
 pub fn suppress(hwnd: isize) {
     // SAFETY: `hwnd` is a live window of the calling thread; `procedure` is a plain function
     // that lives as long as the process, and the id and data are unused.
@@ -18,6 +23,10 @@ pub fn suppress(hwnd: isize) {
     }
 }
 
+#[cfg(target_abi = "uwp")]
+pub fn suppress(_hwnd: isize) {}
+
+#[cfg(all(windows, not(target_abi = "uwp")))]
 unsafe extern "system" fn procedure(
     hwnd: HWND,
     message: u32,
@@ -34,11 +43,12 @@ unsafe extern "system" fn procedure(
 }
 
 /// The low four bits of `wparam` are used by the system, so they are masked off.
+#[cfg(all(windows, not(target_abi = "uwp")))]
 fn is_key_menu(message: u32, wparam: usize) -> bool {
     message == WM_SYSCOMMAND && (wparam & 0xfff0) == SC_KEYMENU as usize
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_abi = "uwp")))]
 mod tests {
     use super::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::{SC_CLOSE, WM_KEYDOWN};

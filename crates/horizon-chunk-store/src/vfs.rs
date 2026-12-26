@@ -253,9 +253,38 @@ enum Creation {
 /// store can then report a successful sync and still lose the name on a power cut.
 static CREATIONS: Mutex<BTreeMap<PathBuf, Creation>> = Mutex::new(BTreeMap::new());
 
+fn canonicalize_path(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(not(target_abi = "uwp"))]
+    {
+        std::fs::canonicalize(path)
+    }
+    #[cfg(target_abi = "uwp")]
+    {
+        match std::fs::canonicalize(path) {
+            Ok(p) => Ok(p),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(e),
+            Err(_) => {
+                std::fs::metadata(path)?;
+                let abs = std::path::absolute(path)?;
+                let mut out = PathBuf::new();
+                for comp in abs.components() {
+                    match comp {
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => {
+                            out.pop();
+                        }
+                        other => out.push(other.as_os_str()),
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
 fn canonical_entry(path: &Path) -> io::Result<PathBuf> {
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    Ok(parent_dir(path).canonicalize()?.join(name))
+    Ok(canonicalize_path(parent_dir(path))?.join(name))
 }
 
 fn tracked_entry(creations: &BTreeMap<PathBuf, Creation>, name: &Path) -> Option<PathBuf> {
@@ -292,12 +321,12 @@ fn tracked_entry(creations: &BTreeMap<PathBuf, Creation>, name: &Path) -> Option
         {
             return None;
         }
-        let canonical = name.canonicalize().ok()?;
+        let canonical = canonicalize_path(name).ok()?;
         siblings
             .find(|candidate| {
                 std::fs::symlink_metadata(candidate)
                     .is_ok_and(|metadata| !metadata.file_type().is_symlink())
-                    && candidate.canonicalize().is_ok_and(|path| path == canonical)
+                    && canonicalize_path(candidate).is_ok_and(|path| path == canonical)
             })
             .cloned()
     }
@@ -382,7 +411,14 @@ impl RealVfs {
             )));
         }
         self.counters.syncs.fetch_add(1, Ordering::Relaxed);
-        #[cfg(any(unix, windows))]
+        #[cfg(target_abi = "uwp")]
+        let synced: io::Result<()> = {
+            if !std::fs::metadata(dir)?.is_dir() {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+            Ok(())
+        };
+        #[cfg(all(any(unix, windows), not(target_abi = "uwp")))]
         let file = match open_dir(dir) {
             Ok(file) => file,
             // A standard Windows user cannot open some system ancestors for writing.
@@ -398,7 +434,7 @@ impl RealVfs {
             }
             Err(error) => return Err(error),
         };
-        #[cfg(any(unix, windows))]
+        #[cfg(all(any(unix, windows), not(target_abi = "uwp")))]
         let synced = {
             if !file.metadata()?.is_dir() {
                 return Err(io::ErrorKind::NotADirectory.into());
@@ -668,8 +704,8 @@ impl Vfs for RealVfs {
         removed
     }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        let dir = parent_dir(from).canonicalize()?;
-        if dir != parent_dir(to).canonicalize()? {
+        let dir = canonicalize_path(parent_dir(from))?;
+        if dir != canonicalize_path(parent_dir(to))? {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         if !self.tracks_names() || from == to {
@@ -745,13 +781,13 @@ impl Vfs for RealVfs {
             }
             return Ok(());
         }
-        let dir = parent_dir(name).canonicalize()?;
+        let dir = canonicalize_path(parent_dir(name))?;
         let name = match name.file_name() {
             Some(segment) => dir.join(segment),
-            None => name.canonicalize()?,
+            None => canonicalize_path(name)?,
         };
         if std::fs::symlink_metadata(&name)?.file_type().is_symlink() {
-            name.canonicalize()?;
+            canonicalize_path(&name)?;
             let target = dir.join(std::fs::read_link(&name)?);
             let names: Vec<_> = target
                 .ancestors()
@@ -772,7 +808,7 @@ impl Vfs for RealVfs {
     }
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         if self.tracks_names() {
-            let dir = dir.canonicalize()?;
+            let dir = canonicalize_path(dir)?;
             return self.sync_names(&mut CREATIONS.lock().unwrap(), &dir, None)?;
         }
         if self.mode != SyncMode::None {

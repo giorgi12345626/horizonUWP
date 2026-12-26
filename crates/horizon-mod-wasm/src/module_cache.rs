@@ -10,8 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use wasmtime::{Engine, Module};
 
-#[cfg(windows)]
+#[cfg(all(windows, not(target_abi = "uwp")))]
 #[path = "module_cache_windows.rs"]
+mod windows;
+#[cfg(target_abi = "uwp")]
+#[path = "module_cache_uwp.rs"]
 mod windows;
 
 /// The budget for current-engine entries: 1 GiB holds 30 copies of the largest measured

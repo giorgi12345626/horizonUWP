@@ -1,18 +1,26 @@
 //! Windows file publication and removal through open handles.
 
 use std::io;
-use std::mem::{offset_of, size_of, size_of_val};
-use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
+#[cfg(not(target_abi = "uwp"))]
+use std::mem::{offset_of, size_of};
+use std::mem::size_of_val;
+#[cfg(not(target_abi = "uwp"))]
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsHandle, BorrowedHandle};
+#[cfg(not(target_abi = "uwp"))]
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_RENAME_INFORMATION, FileRenameInformation, NtSetInformationFile,
 };
+#[cfg(not(target_abi = "uwp"))]
 use windows_sys::Win32::Foundation::{HANDLE, RtlNtStatusToDosError};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
 };
+#[cfg(not(target_abi = "uwp"))]
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 // FILE_RENAME_INFORMATION ends in a variable-length UTF-16 name.
+#[cfg(not(target_abi = "uwp"))]
 #[repr(C)]
 struct RenameBuffer {
     replace: u32,
@@ -21,16 +29,34 @@ struct RenameBuffer {
     name: [u16; 256],
 }
 
+#[cfg(not(target_abi = "uwp"))]
 const _: () =
     assert!(offset_of!(RenameBuffer, root) == offset_of!(FILE_RENAME_INFORMATION, RootDirectory));
+#[cfg(not(target_abi = "uwp"))]
 const _: () = assert!(
     offset_of!(RenameBuffer, name_bytes) == offset_of!(FILE_RENAME_INFORMATION, FileNameLength)
 );
+#[cfg(not(target_abi = "uwp"))]
 const _: () =
     assert!(offset_of!(RenameBuffer, name) == offset_of!(FILE_RENAME_INFORMATION, FileName));
 
 /// Rename the file relative to an open destination directory. The source handle
 /// needs DELETE access. The destination name must be one file name.
+#[cfg(target_abi = "uwp")]
+pub fn rename_new(
+    _file: BorrowedHandle<'_>,
+    _target: BorrowedHandle<'_>,
+    _name: &str,
+) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "NtSetInformationFile rename_new is unavailable on UWP",
+    ))
+}
+
+/// Rename the file relative to an open destination directory. The source handle
+/// needs DELETE access. The destination name must be one file name.
+#[cfg(not(target_abi = "uwp"))]
 pub fn rename_new(
     file: BorrowedHandle<'_>,
     target: BorrowedHandle<'_>,
@@ -75,6 +101,7 @@ pub fn rename_new(
 
 /// Delete the file or empty directory when its remaining handles close.
 pub fn delete_on_close(file: &impl AsHandle) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: the borrow keeps the handle open and the disposition stays live
     // with the size required for this information class.

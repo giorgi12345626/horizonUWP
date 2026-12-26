@@ -200,8 +200,22 @@ pub fn status() -> Status {
 }
 
 /// The memory left now, the tightest of the machine, the control group and the budget variable.
+/// External memory reading provider (used by UWP host to report exact AppContainer
+/// limits from `Windows::System::MemoryManager` on Xbox Dev Mode's 5 GiB cap).
+static EXTERNAL_PROVIDER: std::sync::OnceLock<fn() -> Option<Reading>> = std::sync::OnceLock::new();
+
+/// Registers an external memory reading provider once (e.g. UWP `MemoryManager`).
+pub fn set_provider(provider: fn() -> Option<Reading>) {
+    let _ = EXTERNAL_PROVIDER.set(provider);
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn read() -> Option<Reading> {
+    if let Some(p) = EXTERNAL_PROVIDER.get()
+        && let Some(r) = p()
+    {
+        return Some(r);
+    }
     let mut readings = Vec::new();
     if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
         readings.extend(meminfo(&text));
@@ -220,6 +234,23 @@ fn read() -> Option<Reading> {
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn read() -> Option<Reading> {
+    if let Some(p) = EXTERNAL_PROVIDER.get()
+        && let Some(r) = p()
+    {
+        return Some(r);
+    }
+    #[cfg(target_abi = "uwp")]
+    {
+        // Fallback if the UWP host hasn't registered `MemoryManager` yet:
+        // Xbox Dev Mode caps UWP apps at ~5 GiB unified RAM.
+        let used = crate::process_memory::resident_bytes().unwrap_or(0);
+        let budget = 5120u64 << 20;
+        return Some(Reading {
+            total: budget,
+            available: budget.saturating_sub(used),
+        });
+    }
+    #[cfg(not(target_abi = "uwp"))]
     None
 }
 

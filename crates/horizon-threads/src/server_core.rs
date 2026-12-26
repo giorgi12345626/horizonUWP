@@ -1069,8 +1069,10 @@ mod os {
     use windows_sys::Win32::System::SystemInformation::{
         CpuSetInformation, GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
     };
+    #[cfg(not(target_abi = "uwp"))]
+    use windows_sys::Win32::System::Threading::GetActiveProcessorGroupCount;
     use windows_sys::Win32::System::Threading::{
-        GetActiveProcessorGroupCount, GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask,
+        GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask,
         GetProcessDefaultCpuSets, GetThreadGroupAffinity, GetThreadSelectedCpuSets,
         SetThreadSelectedCpuSets,
     };
@@ -1101,6 +1103,7 @@ mod os {
         // SAFETY: plain calls; the out pointers are live locals, the buffer is as long as said,
         // and each record is read within the length the system returned, by its own size.
         unsafe {
+            #[cfg(not(target_abi = "uwp"))]
             if GetActiveProcessorGroupCount() != 1 {
                 return None;
             }

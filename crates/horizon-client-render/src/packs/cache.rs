@@ -180,6 +180,35 @@ fn needs_content(path: &Path, pack: Option<&Pack>) -> bool {
                 })
         })
 }
+fn canonicalize_path(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(not(target_abi = "uwp"))]
+    {
+        fs::canonicalize(path)
+    }
+    #[cfg(target_abi = "uwp")]
+    {
+        match fs::canonicalize(path) {
+            Ok(p) => Ok(p),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(e),
+            Err(_) => {
+                fs::metadata(path)?;
+                let abs = std::path::absolute(path)?;
+                let mut out = PathBuf::new();
+                for comp in abs.components() {
+                    match comp {
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => {
+                            out.pop();
+                        }
+                        other => out.push(other.as_os_str()),
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
 fn tree_inner(
     hash: &mut Sha256,
     path: &Path,
@@ -196,7 +225,7 @@ fn tree_inner(
     }
     if path.is_dir() {
         let canonical = if pack.is_some() {
-            let canonical = fs::canonicalize(path)?;
+            let canonical = canonicalize_path(path)?;
             if !active.insert(canonical.clone()) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,

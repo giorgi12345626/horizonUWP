@@ -17,3 +17,6 @@ RUSTC_BOOTSTRAP = "1"
 
 [build]
 rustflags = ["-Zthreads=8"]
+
+[target.x86_64-uwp-windows-msvc]
+rustflags = ["-C", "target-cpu=znver2"]

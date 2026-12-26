@@ -160,7 +160,13 @@ fn copy_pack(from: &Path, dir: &Path) -> io::Result<()> {
     let name = from.file_name().ok_or_else(invalid)?;
     fs::create_dir_all(dir)?;
     // A folder dropped onto its own descendant must not recursively copy itself.
-    if kind.is_dir() && dir.canonicalize()?.starts_with(from.canonicalize()?) {
+    #[cfg(not(target_abi = "uwp"))]
+    let is_self_descendant = kind.is_dir() && dir.canonicalize()?.starts_with(from.canonicalize()?);
+    #[cfg(target_abi = "uwp")]
+    let is_self_descendant = kind.is_dir()
+        && std::path::absolute(dir)?
+            .starts_with(std::path::absolute(from)?);
+    if is_self_descendant {
         return Err(invalid());
     }
     let target = dir.join(name);

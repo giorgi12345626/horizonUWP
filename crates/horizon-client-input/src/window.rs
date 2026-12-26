@@ -806,7 +806,7 @@ pub fn with_icon(attributes: winit::window::WindowAttributes) -> winit::window::
     let attributes =
         attributes.with_min_inner_size(winit::dpi::LogicalSize::new(320.0f64, 240.0f64));
     let attributes = attributes.with_window_icon(icon.clone());
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(target_abi = "uwp")))]
     let attributes =
         winit::platform::windows::WindowAttributesExtWindows::with_taskbar_icon(attributes, icon);
     attributes

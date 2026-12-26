@@ -901,7 +901,8 @@ impl DxgiSurface {
             #[cfg(dx12)]
             SurfaceTarget::Visual(_)
             | SurfaceTarget::SurfaceHandle(_)
-            | SurfaceTarget::SwapChainPanel(_) => {
+            | SurfaceTarget::SwapChainPanel(_)
+            | SurfaceTarget::CoreWindow(_) => {
                 return Err(crate::SurfaceError::Other(
                     "unsupported DXGI surface target",
                 ))
@@ -952,7 +953,8 @@ impl DxgiSurface {
             #[cfg(dx12)]
             SurfaceTarget::Visual(_)
             | SurfaceTarget::SurfaceHandle(_)
-            | SurfaceTarget::SwapChainPanel(_) => {}
+            | SurfaceTarget::SwapChainPanel(_)
+            | SurfaceTarget::CoreWindow(_) => {}
         }
 
         swapchain1.cast::<IDXGISwapChain3>().map_err(|err| {

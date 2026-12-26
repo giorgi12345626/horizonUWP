@@ -24,7 +24,7 @@ impl Game<'_> {
         let Some(icon) = horizon_client::window::decode_icon(png) else {
             return false;
         };
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", not(target_abi = "uwp")))]
         winit::platform::windows::WindowExtWindows::set_taskbar_icon(&**window, Some(icon.clone()));
         window.set_window_icon(Some(icon));
         true

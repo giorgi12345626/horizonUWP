@@ -3,13 +3,19 @@
 //! until a frame is presented. The game draws its boot animation
 //! (`ui_theme::BootPainter`) on the CPU meanwhile and shows it with GDI here.
 
+#[cfg(all(windows, not(target_abi = "uwp")))]
 use windows_sys::Win32::Foundation::HWND;
+#[cfg(all(windows, not(target_abi = "uwp")))]
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, ReleaseDC, SetDIBitsToDevice,
 };
 
+#[cfg(target_abi = "uwp")]
+pub fn paint(_hwnd: isize, _pixels: &[u32], _width: u32, _height: u32) {}
+
 /// Shows `pixels` (`0x00RRGGBB`, top row first, `width` by `height`) at the top left of the
 /// client area of the window at `hwnd`.
+#[cfg(all(windows, not(target_abi = "uwp")))]
 pub fn paint(hwnd: isize, pixels: &[u32], width: u32, height: u32) {
     let (Ok(w), Ok(h)) = (i32::try_from(width), i32::try_from(height)) else {
         return;

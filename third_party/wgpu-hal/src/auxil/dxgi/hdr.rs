@@ -21,15 +21,14 @@ type Primaries = [[f32; 2]; 3];
 
 /// Reference primaries (CIE 1931 xy: red, green, blue) for the three coarse
 /// gamut buckets, used to classify a display's reported primaries.
+#[cfg(not(target_abi = "uwp"))]
 const REC709: Primaries = [[0.640, 0.330], [0.300, 0.600], [0.150, 0.060]];
+#[cfg(not(target_abi = "uwp"))]
 const DISPLAY_P3: Primaries = [[0.680, 0.320], [0.265, 0.690], [0.150, 0.060]];
+#[cfg(not(target_abi = "uwp"))]
 const REC2020: Primaries = [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]];
 
-/// Classifies reported primaries into the closest coarse [`wgt::DisplayGamut`]
-/// bucket (least-squares over the R/G/B chromaticities). Advisory only.
-///
-/// Returns `None` if every primary is zeroed (the EDID reported nothing usable),
-/// so a bogus all-zero descriptor is not misclassified as sRGB.
+#[cfg(not(target_abi = "uwp"))]
 fn classify_gamut(red: [f32; 2], green: [f32; 2], blue: [f32; 2]) -> Option<wgt::DisplayGamut> {
     let measured = [red, green, blue];
     if measured.iter().all(|p| p[0] == 0.0 && p[1] == 0.0) {
@@ -64,6 +63,7 @@ fn classify_gamut(red: [f32; 2], green: [f32; 2], blue: [f32; 2]) -> Option<wgt:
 /// advisory (EDID-sourced); see [`wgt::DisplayLuminance`].
 ///
 /// [`IDXGIOutput6::GetDesc1`]: windows::Win32::Graphics::Dxgi::IDXGIOutput6::GetDesc1
+#[cfg(not(target_abi = "uwp"))]
 fn display_hdr_info_from_desc1(
     desc1: &Dxgi::DXGI_OUTPUT_DESC1,
     sdr_white_nits: Option<f32>,
@@ -145,15 +145,23 @@ impl DxgiHdrSource {
     /// pre-Win10-1703 system without `IDXGIOutput6`, or a COM failure). Never
     /// panics.
     pub fn display_hdr_info(&self) -> Option<wgt::DisplayHdrInfo> {
-        let desc1 = self.output_desc1()?;
-        let sdr_white_nits = sdr_white_nits_for_monitor(desc1.Monitor);
-        Some(display_hdr_info_from_desc1(&desc1, sdr_white_nits))
+        #[cfg(target_abi = "uwp")]
+        {
+            None
+        }
+        #[cfg(not(target_abi = "uwp"))]
+        {
+            let desc1 = self.output_desc1()?;
+            let sdr_white_nits = sdr_white_nits_for_monitor(desc1.Monitor);
+            Some(display_hdr_info_from_desc1(&desc1, sdr_white_nits))
+        }
     }
 
     /// The [`DXGI_OUTPUT_DESC1`] for the window's monitor, reusing the cached
     /// factory unless DXGI reports it stale.
     ///
     /// [`DXGI_OUTPUT_DESC1`]: Dxgi::DXGI_OUTPUT_DESC1
+    #[cfg(not(target_abi = "uwp"))]
     fn output_desc1(&self) -> Option<Dxgi::DXGI_OUTPUT_DESC1> {
         let mut factory = self.factory.lock();
 
@@ -185,6 +193,7 @@ impl DxgiHdrSource {
 /// on a display wired to a different adapter. `None` if none match.
 ///
 /// [`DXGI_OUTPUT_DESC1`]: Dxgi::DXGI_OUTPUT_DESC1
+#[cfg(not(target_abi = "uwp"))]
 fn output_desc1_from_factory(
     factory: &Dxgi::IDXGIFactory1,
     wnd_handle: HWND,
@@ -266,6 +275,7 @@ fn output_desc1_from_factory(
 /// Returns `None` on any failure (no match, query error, or a `0` reading). Never
 /// panics. Pass [`Dxgi::DXGI_OUTPUT_DESC1::Monitor`] so the value matches the rest
 /// of the `DisplayHdrInfo`.
+#[cfg(not(target_abi = "uwp"))]
 fn sdr_white_nits_for_monitor(hmonitor: Gdi::HMONITOR) -> Option<f32> {
     use windows::Win32::{
         Devices::Display::{

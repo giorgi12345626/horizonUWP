@@ -358,8 +358,44 @@ fn prefix_inside(prefix: &str) -> bool {
     prefix.is_empty() || stays_inside(prefix.trim_end_matches('/'))
 }
 
+fn canonicalize_dir(dir: &Path) -> io::Result<PathBuf> {
+    #[cfg(not(target_abi = "uwp"))]
+    {
+        fs::canonicalize(dir)
+    }
+    #[cfg(target_abi = "uwp")]
+    {
+        match fs::canonicalize(dir) {
+            Ok(p) => Ok(p),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(e),
+            Err(_) => {
+                // Verify the directory exists and normalize lexically for cycle tracking
+                // without altering `root`/`dir` passed to `strip_prefix`.
+                if !fs::metadata(dir)?.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotADirectory,
+                        "not a directory",
+                    ));
+                }
+                let abs = std::path::absolute(dir)?;
+                let mut out = PathBuf::new();
+                for comp in abs.components() {
+                    match comp {
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => {
+                            out.pop();
+                        }
+                        other => out.push(other.as_os_str()),
+                    }
+                }
+                Ok(PathBuf::from(out.to_string_lossy().to_ascii_lowercase()))
+            }
+        }
+    }
+}
+
 fn walk(root: &Path, dir: &Path, out: &mut Vec<String>, active: &mut BTreeSet<PathBuf>) {
-    let Ok(canonical) = fs::canonicalize(dir) else {
+    let Ok(canonical) = canonicalize_dir(dir) else {
         return;
     };
     if !active.insert(canonical.clone()) {

@@ -208,10 +208,12 @@ impl Options {
         let mut o = Self {
             resources: if sibling.join("horizon-resources.json").exists() {
                 sibling
+            } else if cfg!(target_abi = "uwp") {
+                std::path::Path::new("resources").join(horizon_core::VANILLA_VERSION)
             } else {
                 std::path::Path::new(".local/horizon-client").join(horizon_core::VANILLA_VERSION)
             },
-            distance: 12,
+            distance: if cfg!(target_abi = "uwp") { 8 } else { 12 },
             distance_override: None,
             seed: None,
             developer_single_player: false,
@@ -259,7 +261,7 @@ impl Options {
                 ..Default::default()
             },
             execution_role: execution_role::ExecutionRole::Client,
-            fullscreen: false,
+            fullscreen: cfg!(target_abi = "uwp"),
             game_dir: Some(context.game_dir),
             quick_play: None,
             session_file: std::env::var("HORIZON_SESSION_FILE").ok(),

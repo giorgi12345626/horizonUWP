@@ -389,10 +389,10 @@ fn resolve_dimension(dimension: &Path) -> Result<(PathBuf, PathBuf, Option<Strin
         return Err("dimension path must not contain '..'".into());
     }
     let lexical = world_context(&path)?;
-    let root = path.canonicalize()?;
+    let root = crate::factory::canonicalize_path(&path)?;
     let canonical = world_context(&root)?;
     if let Some((world, id)) = lexical {
-        let world = world.canonicalize()?;
+        let world = crate::factory::canonicalize_path(world)?;
         if !canonical
             .as_ref()
             .is_some_and(|(owner, key)| *owner == world && *key == id)

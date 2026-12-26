@@ -2,65 +2,65 @@
 //! (a Bluetooth report can take milliseconds), so the game only hands over what the pad should
 //! do.
 use crate::dualshock;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 use crate::retry::{RETRY_INTERVAL, RetryBudget};
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 use crate::workers::{RUMBLE_WAIT, Workers};
-#[cfg(windows)]
+#[cfg(all(windows, not(target_abi = "uwp")))]
 use crate::xbox::wgi;
 use crate::xbox::{Motors, Target};
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 use crate::xbox::{bluetooth, is_xbox_one, magnitude, usb};
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 use hidapi::{BusType, HidApi, HidDevice, HidError};
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 use std::fmt;
 use std::sync::Arc;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 use std::time::Instant;
 
 /// Why a pad could not take a report.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 #[derive(Debug)]
 pub enum Error {
     /// hidapi refused the report: a pad that went away, an endpoint another process holds.
     Hid(HidError),
     /// Windows.Gaming.Input refused it.
-    #[cfg(windows)]
+    #[cfg(all(windows, not(target_abi = "uwp")))]
     Wgi(windows::core::Error),
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Hid(e) => write!(f, "{e}"),
-            #[cfg(windows)]
+            #[cfg(all(windows, not(target_abi = "uwp")))]
             Error::Wgi(e) => write!(f, "Windows.Gaming.Input: {e}"),
         }
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 impl std::error::Error for Error {}
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 impl From<HidError> for Error {
     fn from(e: HidError) -> Self {
         Error::Hid(e)
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(target_abi = "uwp")))]
 impl From<windows::core::Error> for Error {
     fn from(e: windows::core::Error) -> Self {
         Error::Wgi(e)
@@ -91,7 +91,7 @@ pub fn output_supported(transport: Transport) -> bool {
 }
 
 /// An open pad the output drives itself: its HID endpoint, or Windows.Gaming.Input on Windows.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 pub struct Xbox {
     backend: Backend,
     transport: Transport,
@@ -105,7 +105,7 @@ pub struct Xbox {
 /// A clone takes the USB effect offsets instead, but Windows refuses a report ID the pad's
 /// Bluetooth collection doesn't declare (`ERROR_INVALID_PARAMETER`), so which packet carries them
 /// differs: most clones declare 0x11 like Sony's, some declare 0x05.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Report {
     /// Sony's 0x11 report, effect at 6: [`dualshock::bluetooth`].
@@ -118,14 +118,14 @@ enum Report {
     Usb,
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 enum Backend {
     Hid(HidDevice),
-    #[cfg(windows)]
+    #[cfg(all(windows, not(target_abi = "uwp")))]
     Wgi(wgi::Pad),
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 impl Xbox {
     /// The pad `target` names, on the link it is on. Windows.Gaming.Input says which link the
     /// pad is on: a wired pad goes through it (its HID endpoint takes no report), and a paired
@@ -210,7 +210,7 @@ impl Xbox {
         if skipped && !SKIPPED.swap(true, Ordering::Relaxed) {
             log::info!("Horizon: a wired Xbox pad has no output on this system");
         }
-        #[cfg(windows)]
+        #[cfg(all(windows, not(target_abi = "uwp")))]
         if frame == Frame::Gip {
             match wgi::Pad::open(target) {
                 // A cable: WGI is the only way to its trigger motors.
@@ -264,7 +264,7 @@ impl Xbox {
                         // differs in), so it stays there: elsewhere a genuine pad whose serial the
                         // backend doesn't expose keeps Sony's report, as it had.
                         let mut report = Report::Sony;
-                        #[cfg(windows)]
+                        #[cfg(all(windows, not(target_abi = "uwp")))]
                         if frame == Frame::Dualshock
                             && transport == Transport::Bluetooth
                             && !is_sonys_dualshock(info.serial_number())
@@ -280,7 +280,7 @@ impl Xbox {
                             _ => {}
                         }
                         log_open(info, frame, transport, report);
-                        #[cfg(windows)]
+                        #[cfg(all(windows, not(target_abi = "uwp")))]
                         if std::env::var_os("HORIZON_CONTROLLER_PROBE").is_some()
                             && frame == Frame::Dualshock
                             && transport == Transport::Bluetooth
@@ -369,7 +369,7 @@ impl Xbox {
                     }
                 },
             },
-            #[cfg(windows)]
+            #[cfg(all(windows, not(target_abi = "uwp")))]
             Backend::Wgi(pad) => pad.write(motors)?,
         };
         Ok(())
@@ -384,7 +384,7 @@ impl Xbox {
 /// has its own silent-drop report on some adapters, libusb/hidapi#513, which surfaces as `Ok`, so
 /// the fallback cannot see it: `HORIZON_CONTROLLER_PIPE=control` takes the control pipe first for
 /// a pad that comes out silent there.)
-#[cfg(windows)]
+#[cfg(all(windows, not(target_abi = "uwp")))]
 fn write_bluetooth(device: &HidDevice, report: &[u8]) -> std::result::Result<(), HidError> {
     if std::env::var("HORIZON_CONTROLLER_PIPE").as_deref() == Ok("control") {
         return device.send_output_report(report);
@@ -410,7 +410,8 @@ fn send_bluetooth<E: std::fmt::Display>(
         Err(interrupt) => match control(report) {
             Ok(()) => {
                 // A stack that needs the control pipe is unusual: say so once, not per report.
-                static FELL_BACK: AtomicBool = AtomicBool::new(false);
+                static FELL_BACK: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
                 if !FELL_BACK.swap(true, Ordering::Relaxed) {
                     log::info!(
                         "Horizon: controller: a Bluetooth report took the control pipe: {interrupt}"
@@ -434,7 +435,7 @@ fn write_bluetooth(device: &HidDevice, report: &[u8]) -> std::result::Result<(),
 /// a distinct lightbar colour, then the motors stop. The player says which step did something and
 /// the log says which step was which, so "no vibration over Bluetooth" stops being a guess about
 /// which of the two the pad wants. It runs once, as the pad opens, before the game writes anything.
-#[cfg(windows)]
+#[cfg(all(windows, not(target_abi = "uwp")))]
 fn probe_bluetooth(device: &HidDevice) {
     log::info!(
         "Horizon: controller: probe: four reports, 1.5 s each. Note which one buzzes or changes the lightbar: 1 = red, 2 = green, 3 = blue, 4 = white"
@@ -471,7 +472,7 @@ fn probe_bluetooth(device: &HidDevice) {
 }
 
 /// One probe report, on the pipe and in the layout the caller names.
-#[cfg(windows)]
+#[cfg(all(windows, not(target_abi = "uwp")))]
 fn probe_write(
     device: &HidDevice,
     motors: Motors,
@@ -501,6 +502,7 @@ fn probe_write(
 /// carries output. A DualShock 4 on Bluetooth also gets a line naming the pad, whether it lists a
 /// serial, and which report it was given: that is the question a "no vibration over Bluetooth"
 /// report turns on.
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 fn log_open(info: &hidapi::DeviceInfo, frame: Frame, transport: Transport, report: Report) {
     if std::env::var_os("HORIZON_CONTROLLER_LOG").is_none() {
         return;
@@ -561,7 +563,7 @@ pub type Rumble = Vec<(Motors, Duration)>;
 
 // On iOS no thread reads the queue (the Link never opens); the variants stay so the
 // Link's API is the same everywhere.
-#[cfg_attr(target_os = "ios", allow(dead_code))]
+#[cfg_attr(any(target_os = "ios", target_abi = "uwp"), allow(dead_code))]
 enum Message {
     /// And when the game sent it.
     Rumble(Rumble, Instant),
@@ -571,7 +573,7 @@ enum Message {
 }
 
 /// Identical pads count as one, as their order can change.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 pub(crate) static WORKERS: Workers<Target> =
     Workers::new(|a, b| a.matches(b.vendor, b.product) || b.matches(a.vendor, a.product));
 
@@ -582,14 +584,20 @@ pub struct Link {
     tx: Option<Sender<Message>>,
     /// 0: no pad open, else 1 + the transport.
     open: Arc<AtomicU8>,
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
     stop: Arc<AtomicBool>,
 }
 
 impl Link {
+    /// No separate HID/WGI grips thread on UWP (gilrs handles Windows.Gaming.Input).
+    #[cfg(target_abi = "uwp")]
+    pub fn start_grips(_target: Target) -> Link {
+        Link::closed()
+    }
+
     /// Native Windows grip feedback, without a background mixer writing
     /// zeroes every 50 ms while the four-motor writer owns the pad.
-    #[cfg(windows)]
+    #[cfg(all(windows, not(target_abi = "uwp")))]
     pub fn start_grips(target: Target) -> Link {
         Link::spawn(target, move |open, stop, rx| {
             let mut writer = Writer::new(open, stop, target);
@@ -602,7 +610,7 @@ impl Link {
 
     /// Start the thread and look for the pad `target` names. Where the output is turned off
     /// ([`crate::output_allowed`]) no thread starts and the Link stays closed.
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
     pub fn start(target: Target) -> Link {
         if !crate::output_allowed() {
             return Link::closed();
@@ -615,7 +623,7 @@ impl Link {
     /// Write to the pad `target` names from now on. The old thread may be in the middle of a slow
     /// scan or write: the new one waits for it, not the caller, so the two never hold the same pad
     /// at once.
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
     pub fn retarget(&mut self, target: Target) {
         if crate::output_allowed() {
             // The old one is told to stop before the new one looks for whom to wait for.
@@ -625,11 +633,11 @@ impl Link {
     }
 
     /// No output on iOS.
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_abi = "uwp"))]
     pub fn retarget(&mut self, _target: Target) {}
 
     /// Run `writer` on a thread of its own, once no worker told to stop still has the pad.
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
     fn spawn(
         target: Target,
         writer: impl FnOnce(Arc<AtomicU8>, Arc<AtomicBool>, mpsc::Receiver<Message>) + Send + 'static,
@@ -656,7 +664,7 @@ impl Link {
     }
 
     /// No output on iOS: hidapi has no backend there. The Link never opens.
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_abi = "uwp"))]
     pub fn start(_target: Target) -> Link {
         Link::closed()
     }
@@ -666,7 +674,7 @@ impl Link {
         Link {
             tx: None,
             open: Arc::new(AtomicU8::new(0)),
-            #[cfg(not(target_os = "ios"))]
+            #[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
             stop: Arc::default(),
         }
     }
@@ -704,7 +712,7 @@ impl Link {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 impl Drop for Link {
     fn drop(&mut self) {
         // The channel closes after this, which wakes the thread.
@@ -714,12 +722,12 @@ impl Drop for Link {
 
 /// Looks for the pad this many times, a second apart, after a scan finds nothing (its hidraw
 /// node may appear after the controller does).
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 const SCAN_TRIES: u32 = 5;
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 struct Writer {
-    #[cfg(windows)]
+    #[cfg(all(windows, not(target_abi = "uwp")))]
     grips_only: bool,
     api: Option<HidApi>,
     pad: Option<Box<dyn Handle>>,
@@ -745,23 +753,23 @@ struct Writer {
 
 /// What the writer needs from an open pad. It is a trait so the state machine can be tested
 /// without hardware.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 trait Handle: Send {
     fn write(&mut self, motors: Motors, light: Option<[u8; 3]>) -> std::result::Result<(), String>;
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 impl Handle for Xbox {
     fn write(&mut self, motors: Motors, light: Option<[u8; 3]>) -> std::result::Result<(), String> {
         Xbox::write(self, motors, light).map_err(|e| e.to_string())
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 impl Writer {
     fn new(open: Arc<AtomicU8>, stop: Arc<AtomicBool>, target: Target) -> Self {
         Writer {
-            #[cfg(windows)]
+            #[cfg(all(windows, not(target_abi = "uwp")))]
             grips_only: false,
             api: None,
             pad: None,
@@ -839,7 +847,7 @@ impl Writer {
     fn scan(&mut self) {
         self.scans_left -= 1;
         self.next_scan = Instant::now() + RETRY_INTERVAL;
-        #[cfg(windows)]
+        #[cfg(all(windows, not(target_abi = "uwp")))]
         if self.grips_only {
             match wgi::Pad::grips(self.target) {
                 Ok(Some(pad)) => {
@@ -986,7 +994,7 @@ impl Writer {
     }
 }
 
-#[cfg(all(test, not(target_os = "ios")))]
+#[cfg(all(test, not(any(target_os = "ios", target_abi = "uwp"))))]
 mod tests {
     use super::*;
 

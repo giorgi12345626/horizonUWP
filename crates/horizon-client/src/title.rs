@@ -4951,9 +4951,24 @@ pub fn is_save_folder(saves: &Path, folder: &str) -> bool {
 /// it (`list_worlds`: a level.dat or level.dat_old in the folder), whose folder resolves inside `saves`,
 /// so a link pointing out of it does not count. Nothing is created: a folder that is not a save is None.
 pub fn world_request_entry(saves: &Path, folder: &str) -> Option<WorldEntry> {
+    #[cfg(not(target_abi = "uwp"))]
     let (Ok(root), Ok(dir)) = (
         std::fs::canonicalize(saves),
         std::fs::canonicalize(saves.join(folder)),
+    ) else {
+        return None;
+    };
+    #[cfg(target_abi = "uwp")]
+    let (Ok(root), Ok(dir)) = (
+        std::fs::canonicalize(saves).or_else(|_| {
+            std::fs::metadata(saves)?;
+            std::path::absolute(saves)
+        }),
+        std::fs::canonicalize(saves.join(folder)).or_else(|_| {
+            let p = saves.join(folder);
+            std::fs::metadata(&p)?;
+            std::path::absolute(&p)
+        }),
     ) else {
         return None;
     };

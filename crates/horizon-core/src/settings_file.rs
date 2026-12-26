@@ -6,6 +6,35 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 static SAVES: AtomicU32 = AtomicU32::new(0);
 
+fn canonicalize_path(path: &Path) -> io::Result<std::path::PathBuf> {
+    #[cfg(not(target_abi = "uwp"))]
+    {
+        fs::canonicalize(path)
+    }
+    #[cfg(target_abi = "uwp")]
+    {
+        match fs::canonicalize(path) {
+            Ok(p) => Ok(p),
+            Err(e) if e.kind() == ErrorKind::NotFound => Err(e),
+            Err(_) => {
+                fs::metadata(path)?;
+                let abs = std::path::absolute(path)?;
+                let mut out = std::path::PathBuf::new();
+                for comp in abs.components() {
+                    match comp {
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => {
+                            out.pop();
+                        }
+                        other => out.push(other.as_os_str()),
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
 /// Stage and sync the complete settings before replacing the destination. If replacement
 /// is impossible, keep that copy until the existing file has been updated and synced.
 pub fn write(path: &Path, text: &str) -> io::Result<()> {
@@ -18,7 +47,7 @@ pub fn write(path: &Path, text: &str) -> io::Result<()> {
         // Closed to writing: it stays as it is.
         Err(e) => return Err(e),
     };
-    let target = match fs::canonicalize(path) {
+    let target = match canonicalize_path(path) {
         Ok(target) => target,
         Err(e) if e.kind() == ErrorKind::NotFound && old.is_none() => {
             // Stage a dangling link's first save beside its destination too.

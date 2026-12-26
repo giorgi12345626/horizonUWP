@@ -5994,7 +5994,23 @@ pub fn set_aside_player_json(path: &Path) -> std::io::Result<PathBuf> {
         .and_then(|s| s.to_str())
         .ok_or_else(|| std::io::Error::other("invalid player file name"))?;
     let backup = path.with_file_name(format!("{stem}_corrupted_{}.json", backup_stamp()));
-    fs::hard_link(path, &backup)?;
+    match fs::hard_link(path, &backup) {
+        Ok(()) => {}
+        #[cfg(target_abi = "uwp")]
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            let mut dst = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&backup)?;
+            let mut src = fs::File::open(path)?;
+            if let Err(copy_err) = std::io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
+                drop(dst);
+                let _ = fs::remove_file(&backup);
+                return Err(copy_err);
+            }
+        }
+        Err(err) => return Err(err),
+    }
     sync_folder(path)?;
     fs::remove_file(path)?;
     Ok(backup)

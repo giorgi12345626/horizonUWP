@@ -9,10 +9,10 @@
 //! trigger motors (SDL's `ControllerHasTriggerRumble`): on third-party Xbox pads they buzz.
 //! On iOS the crate builds without hidapi, which has no backend there: [`Link`] never opens.
 pub mod device;
-#[cfg(windows)]
+#[cfg(all(windows, not(target_abi = "uwp")))]
 mod wgi;
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 pub use device::{Error, Xbox};
 pub use device::{Link, Transport};
 

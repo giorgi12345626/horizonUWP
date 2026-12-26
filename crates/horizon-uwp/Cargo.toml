@@ -1,0 +1,38 @@
+[package]
+name = "horizon-uwp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Xbox Series X|S Dev Mode (UWP AppContainer) host for Horizon"
+
+[[bin]]
+name = "horizon-uwp"
+path = "src/main.rs"
+
+[dependencies]
+horizon-system = { path = "../horizon-system" }
+horizon-threads = { path = "../horizon-threads" }
+log = "0.4"
+pollster = "0.4"
+raw-window-handle = "0.6"
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "dx12", "wgsl"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "ApplicationModel",
+    "ApplicationModel_Activation",
+    "ApplicationModel_Core",
+    "Foundation",
+    "Foundation_Collections",
+    "Gaming_Input",
+    "Storage",
+    "Storage_Search",
+    "System",
+    "UI_Core",
+] }
+windows-core = "0.62.2"
+windows-implement = "0.60.2"
+
+[lints]
+workspace = true

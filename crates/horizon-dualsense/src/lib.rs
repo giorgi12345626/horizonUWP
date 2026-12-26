@@ -17,15 +17,15 @@ pub mod dualshock;
 /// "Rumble").
 #[cfg(target_os = "linux")]
 pub mod evdev;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 pub mod haptics;
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_abi = "uwp"))]
 #[path = "haptics_stub.rs"]
 pub mod haptics;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 mod retry;
 pub mod trigger;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 mod workers;
 /// An Xbox One pad's output: its two handle motors and its two impulse triggers
 /// (docs/controllers.md "Xbox One and DualShock 4 output").
@@ -34,7 +34,7 @@ pub mod xbox;
 pub use device::{Link, Transport};
 use std::ffi::OsStr;
 use std::time::Duration;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 use std::time::Instant;
 
 /// Sony's vendor ID and the DualSense's product IDs (the plain pad and the Edge).
@@ -62,14 +62,14 @@ pub fn output_allowed() -> bool {
 /// The game is quitting and has dropped its links: give their threads up to `limit` in all to stop
 /// the motors and free the triggers, which the process's end would leave as they are.
 pub fn finish(limit: Duration) {
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
     {
         let end = Instant::now() + limit;
         device::WORKERS.finish(end);
         xbox::device::WORKERS.finish(end);
         haptics::WORKERS.finish(end);
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_abi = "uwp"))]
     let _ = limit;
 }
 

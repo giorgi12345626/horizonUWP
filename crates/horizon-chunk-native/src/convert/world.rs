@@ -191,7 +191,7 @@ pub(crate) fn convert_world_inner(
     if !exists_dir(&absolute)? {
         return Err(format!("world directory does not exist: {}", world_root.display()).into());
     }
-    let world = absolute.canonicalize()?;
+    let world = crate::factory::canonicalize_path(&absolute)?;
 
     let _lease = factory::reserve_world_conversion(&world)?;
     check_lock_file(&world)?;

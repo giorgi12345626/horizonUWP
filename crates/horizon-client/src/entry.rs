@@ -22,26 +22,44 @@ impl Startup {
 /// and resource marker metadata only: no logging, account loading, mods or worker threads.
 /// Account IO, cwd changes and command registration remain in Options::read, after leases.
 pub fn prepare() -> Startup {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos", windows), not(target_abi = "uwp")))]
     horizon_mod_package::holder::enter();
     game::exit_if_supervisor_is_gone();
     let result: crate::Result<_> = (|| {
         let mut command = std::process::Command::new(std::env::current_exe()?);
-        command.args(std::env::args_os().skip(1));
+        #[cfg(target_abi = "uwp")]
+        let args = std::env::args_os().skip(1).filter(|a| {
+            let s = a.to_string_lossy();
+            !s.starts_with("-ServerName:") && !s.starts_with("/ServerName:")
+        });
+        #[cfg(not(target_abi = "uwp"))]
+        let args = std::env::args_os().skip(1);
+        command.args(args);
         let launch = LaunchArguments::for_command(&command)?;
         let options = game::Options::validate(launch.clone())?;
         Ok((launch, options))
     })();
     let (launch, options) = result.unwrap_or_else(|error| {
+        #[cfg(target_abi = "uwp")]
+        {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("logs/uwp-boot.log")
+            {
+                let _ = writeln!(f, "entry::prepare failed: {error}");
+            }
+        }
         eprintln!("Horizon: {error}");
         std::process::exit(game::exit_code::USAGE);
     });
     let Some(options) = options else {
         std::process::exit(0);
     };
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos", windows), not(target_abi = "uwp")))]
     let capture = horizon_mod_package::holder::acquire(&launch);
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(all(any(target_os = "linux", target_os = "macos", windows), not(target_abi = "uwp"))))]
     let capture = None;
     Startup {
         launch,

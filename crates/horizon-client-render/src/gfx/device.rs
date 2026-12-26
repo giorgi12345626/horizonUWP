@@ -111,6 +111,9 @@ pub(crate) fn backend_order(
     wgpu_backend: bool,
 ) -> Vec<wgpu::Backends> {
     use wgpu::Backends;
+    if cfg!(target_abi = "uwp") {
+        return vec![Backends::DX12];
+    }
     if os == "macos" || wgpu_backend {
         return vec![Backends::default()];
     }

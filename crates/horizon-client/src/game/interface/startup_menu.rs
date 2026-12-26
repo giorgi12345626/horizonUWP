@@ -24,6 +24,8 @@ pub(super) struct StartupMenu {
     source: Option<horizon_assets::resource_source::ResourceSource>,
     cursor: GuiPointer,
     pointer: (f64, f64),
+    #[cfg(target_abi = "uwp")]
+    uwp_mouse_seen: bool,
     modifiers: ModifiersState,
     physical_keys: HashSet<KeyCode>,
     dragging: bool,
@@ -196,6 +198,10 @@ impl StartupMenu {
         game.perf = std::mem::take(&mut self.perf);
         game.mod_jobs = std::mem::take(&mut self.mod_jobs);
         game.cursor = self.cursor;
+        #[cfg(target_abi = "uwp")]
+        {
+            game.uwp_mouse_seen = self.uwp_mouse_seen;
+        }
         game.modifiers = self.modifiers;
         game.physical_keys = std::mem::take(&mut self.physical_keys);
         game.clipboard = std::mem::take(&mut self.clipboard);
@@ -1320,6 +1326,10 @@ impl Loading {
             WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }
                 if self.menu.win.is_some() => {}
             WindowEvent::CursorMoved { position, .. } => {
+                #[cfg(target_abi = "uwp")]
+                {
+                    self.menu.uwp_mouse_seen = true;
+                }
                 self.menu.pointer = (position.x, position.y);
                 self.update_menu_cursor();
                 if self.menu.options_open && self.menu.dragging {
@@ -1597,6 +1607,20 @@ impl Loading {
             && self.menu.win.is_none()
         {
             key_focus::draw_outline(&gui.atlas, batch, focus);
+        }
+        #[cfg(target_abi = "uwp")]
+        if self.menu.uwp_mouse_seen && self.menu.pending.is_none() && self.menu.win.is_none() {
+            use horizon_client::pad_cursor;
+            let (left, top) = pad_cursor::origin(self.menu.cursor.input());
+            batch.sprite_scaled(
+                &gui.atlas,
+                pad_cursor::SPRITE,
+                left,
+                top,
+                pad_cursor::DRAWN,
+                pad_cursor::DRAWN,
+                u32::MAX,
+            );
         }
         // No ClientHost exists while resources load. Toast candidates are
         // admitted on handoff to Game, before their first animation or sound.

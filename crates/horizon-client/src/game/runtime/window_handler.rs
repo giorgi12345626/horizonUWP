@@ -363,6 +363,18 @@ impl Game<'_> {
             }
             return;
         }
+        #[cfg(target_abi = "uwp")]
+        if origin == input_trace::InputOrigin::User
+            && !self.pad_synthetic_input()
+            && matches!(
+                &event,
+                WindowEvent::CursorMoved { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::MouseWheel { .. }
+            )
+        {
+            self.uwp_mouse_seen = true;
+        }
         if matches!(
             &event,
             WindowEvent::MouseInput {
@@ -702,7 +714,7 @@ impl ApplicationHandler for Game<'_> {
                 PhysicalKey::Code(code) => horizon_client::keybinds::key_name(code),
                 PhysicalKey::Unidentified(_) => None,
             };
-            #[cfg(not(target_os = "android"))]
+            #[cfg(not(any(target_os = "android", target_abi = "uwp")))]
             let layout_key = {
                 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
                 horizon_client::keybinds::layout_key_name(
@@ -710,7 +722,7 @@ impl ApplicationHandler for Game<'_> {
                     &event.key_without_modifiers(),
                 )
             };
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_abi = "uwp"))]
             let layout_key =
                 horizon_client::keybinds::layout_key_name(event.physical_key, &event.logical_key);
             let raw_code = horizon_client::keybinds::raw_key_code(event.physical_key);

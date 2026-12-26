@@ -16,12 +16,32 @@ pub(super) fn archive(dir: &Path, generation: u64) -> io::Result<()> {
     let history = dir.join("history");
     fs::create_dir_all(&history)?;
     sync_dir(dir)?;
-    match fs::hard_link(
-        dir.join(WAL_FILE),
-        history.join(format!("{generation}.wal")),
-    ) {
+    let src_path = dir.join(WAL_FILE);
+    let dst_path = history.join(format!("{generation}.wal"));
+    match fs::hard_link(&src_path, &dst_path) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        #[cfg(target_abi = "uwp")]
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dst_path)
+            {
+                Ok(mut dst) => {
+                    let mut src = File::open(&src_path)?;
+                    if let Err(copy_err) =
+                        io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all())
+                    {
+                        drop(dst);
+                        let _ = fs::remove_file(&dst_path);
+                        return Err(copy_err);
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        }
         Err(err) => return Err(err),
     }
     sync_dir(&history)

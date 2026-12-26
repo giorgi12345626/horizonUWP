@@ -30,6 +30,35 @@ fn sync_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn canonicalize_path(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(not(target_abi = "uwp"))]
+    {
+        fs::canonicalize(path)
+    }
+    #[cfg(target_abi = "uwp")]
+    {
+        match fs::canonicalize(path) {
+            Ok(p) => Ok(p),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(e),
+            Err(_) => {
+                fs::metadata(path)?;
+                let abs = std::path::absolute(path)?;
+                let mut out = PathBuf::new();
+                for comp in abs.components() {
+                    match comp {
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => {
+                            out.pop();
+                        }
+                        other => out.push(other.as_os_str()),
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
 /// Moves `from` onto `to` durably. Both must live in the same directory;
 /// `to` may not exist yet. On Windows, a move refused while another handle
 /// holds either file for a moment is made again ([`retry_busy`]).
@@ -46,14 +75,14 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
         // std adds the extended-length prefix for long paths; retain that
         // behavior when calling Win32 directly, including a destination
         // that does not exist yet.
-        let from = fs::canonicalize(from)?;
+        let from = canonicalize_path(from)?;
         let file_name = to.file_name().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("destination path has no file name: {}", to.display()),
             )
         })?;
-        let to = fs::canonicalize(parent_dir(to))?.join(file_name);
+        let to = canonicalize_path(parent_dir(to))?.join(file_name);
         let from: Vec<_> = from.as_os_str().encode_wide().chain(Some(0)).collect();
         let to: Vec<_> = to.as_os_str().encode_wide().chain(Some(0)).collect();
         retry_busy(&BUSY_WAITS_MS, || {

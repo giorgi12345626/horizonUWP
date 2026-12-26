@@ -202,6 +202,35 @@ impl Drop for Lease {
     }
 }
 
+pub(crate) fn canonicalize_path(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(not(target_abi = "uwp"))]
+    {
+        fs::canonicalize(path)
+    }
+    #[cfg(target_abi = "uwp")]
+    {
+        match fs::canonicalize(path) {
+            Ok(p) => Ok(p),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(e),
+            Err(_) => {
+                fs::metadata(path)?;
+                let abs = std::path::absolute(path)?;
+                let mut out = PathBuf::new();
+                for comp in abs.components() {
+                    match comp {
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => {
+                            out.pop();
+                        }
+                        other => out.push(other.as_os_str()),
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
 impl Dimensions {
     fn choose(
         self: &Arc<Self>,
@@ -211,7 +240,7 @@ impl Dimensions {
     ) -> Result<Option<Arc<dyn Backend>>> {
         require_no_conversion_journal(world)?;
         if !is_native_world(world) {
-            let canonical_world = match fs::canonicalize(world) {
+            let canonical_world = match canonicalize_path(world) {
                 Ok(path) => path,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     check_relative_under_world(world, root)?;
@@ -222,7 +251,7 @@ impl Dimensions {
             let dimension = dimension_path(world, &canonical_world, root)?;
             let (recoverable_root, check_root) = match &dimension {
                 DimensionPath::Real(path) => (Some(path.as_path()), Some(path.clone())),
-                DimensionPath::Symlink(_) => (None, fs::canonicalize(root).ok()),
+                DimensionPath::Symlink(_) => (None, canonicalize_path(root).ok()),
             };
             let mut open = self.open.lock().unwrap();
             loop {
@@ -305,12 +334,12 @@ impl Dimensions {
             };
         }
         validate_native_guard(world)?;
-        let canonical_world = fs::canonicalize(world)?;
+        let canonical_world = canonicalize_path(world)?;
         let mut open = self.open.lock().unwrap();
         let root = native_dimension_path(world, &canonical_world, root)?;
         // A concurrent first open may have created the directory under another
         // spelling. Resolve it while holding the same lock as insertion.
-        let root = match fs::canonicalize(&root) {
+        let root = match canonicalize_path(&root) {
             Ok(path) => path,
             Err(error) if error.kind() == io::ErrorKind::NotFound => root,
             Err(error) => return Err(error.into()),
@@ -372,7 +401,7 @@ impl Dimensions {
             shape,
             health.clone(),
         )?;
-        let root = fs::canonicalize(root)?;
+        let root = canonicalize_path(&root)?;
         open.worlds
             .insert(canonical_world.clone(), Arc::downgrade(&health));
         backend.lease = Some(Lease {

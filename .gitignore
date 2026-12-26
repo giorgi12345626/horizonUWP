@@ -47,3 +47,10 @@
 
 # Crowdin's export, read by tools/crowdin_import.py: the lang files are the copy that ships.
 /l10n/
+
+# UWP / Xbox build artifacts and signing certificates.
+target/
+*.appx
+*.msix
+*.pfx
+*.cer

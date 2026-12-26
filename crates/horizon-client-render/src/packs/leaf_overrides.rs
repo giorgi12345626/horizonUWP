@@ -116,7 +116,28 @@ fn verify_dir_readable(root: &Path, overlays: &[String]) -> io::Result<()> {
 }
 
 fn verify_walk(dir: &Path, active: &mut BTreeSet<PathBuf>) -> io::Result<()> {
+    #[cfg(not(target_abi = "uwp"))]
     let canonical = fs::canonicalize(dir)?;
+    #[cfg(target_abi = "uwp")]
+    let canonical = match fs::canonicalize(dir) {
+        Ok(p) => p,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(e),
+        Err(_) => {
+            fs::metadata(dir)?;
+            let abs = std::path::absolute(dir)?;
+            let mut out = PathBuf::new();
+            for comp in abs.components() {
+                match comp {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        out.pop();
+                    }
+                    other => out.push(other.as_os_str()),
+                }
+            }
+            out
+        }
+    };
     if !active.insert(canonical.clone()) {
         return Ok(());
     }

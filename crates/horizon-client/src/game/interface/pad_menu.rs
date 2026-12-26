@@ -2436,10 +2436,29 @@ impl Game<'_> {
             ui.finish();
             return;
         }
-        if !self.pad.in_use && !self.pad.menu.keyboard {
-            return;
-        }
-        let Some((x, y)) = self.pad.menu.pos else {
+        let pad_pos = if self.pad.in_use || self.pad.menu.keyboard {
+            self.pad.menu.pos
+        } else {
+            None
+        };
+        let Some((x, y)) = pad_pos else {
+            // Xbox UWP Game mode may not draw a hardware CoreCursor: reuse
+            // Horizon's virtual menu cursor whenever mouse input is active and
+            // the cursor is visible (`!captured && !pad.menu.os_hidden`).
+            #[cfg(target_abi = "uwp")]
+            if self.uwp_mouse_seen && !self.captured && !self.pad.menu.os_hidden {
+                use horizon_client::pad_cursor;
+                let (left, top) = pad_cursor::origin(self.cursor.input());
+                batch.sprite_scaled(
+                    &self.gui.atlas,
+                    pad_cursor::SPRITE,
+                    left,
+                    top,
+                    pad_cursor::DRAWN,
+                    pad_cursor::DRAWN,
+                    u32::MAX,
+                );
+            }
             return;
         };
         if self.pad_focus_mode()

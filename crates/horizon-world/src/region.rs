@@ -1555,7 +1555,23 @@ impl RegionWriter {
         write_region_header(&mut self.file, &self.offsets, &self.timestamps)?;
         self.file.sync_all()?;
         // Hard-link publication fails atomically if another writer won the name.
-        fs::hard_link(&self.temporary, &self.destination)?;
+        match fs::hard_link(&self.temporary, &self.destination) {
+            Ok(()) => {}
+            #[cfg(target_abi = "uwp")]
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                let mut dst = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&self.destination)?;
+                let mut src = fs::File::open(&self.temporary)?;
+                if let Err(copy_err) = io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
+                    drop(dst);
+                    let _ = fs::remove_file(&self.destination);
+                    return Err(copy_err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
         self.committed = true;
         Ok(())
     }

@@ -8,7 +8,7 @@ mod linux;
 mod linux_split;
 #[cfg(target_os = "macos")]
 mod mac;
-#[cfg(windows)]
+#[cfg(all(windows, not(target_abi = "uwp")))]
 mod windows;
 
 /// A platform's speech (`NarratorWindows`, `NarratorMac`, `NarratorLinux`),
@@ -26,7 +26,7 @@ pub trait Speech {
 /// `Narrator.getNarrator`: the platform's speech, or why there is none
 /// (`Narrator.EMPTY`).
 fn open() -> Result<Box<dyn Speech>, String> {
-    #[cfg(windows)]
+    #[cfg(all(windows, not(target_abi = "uwp")))]
     return windows::Sapi::open().map(|s| Box::new(s) as Box<dyn Speech>);
     #[cfg(target_os = "macos")]
     return mac::Synthesizer::open().map(|s| Box::new(s) as Box<dyn Speech>);

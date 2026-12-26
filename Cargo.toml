@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["crates/horizon-telemetry-server", "launcher", "crates/horizon-mod-registry", "third_party/wgpu-hal", "third_party/naga", "third_party/pp-rs", "third_party/libmimalloc-sys", "tools/fixtures/paper-trace-mod"]
+exclude = ["crates/horizon-telemetry-server", "launcher", "crates/horizon-mod-registry", "third_party/wgpu-hal", "third_party/naga", "third_party/pp-rs", "third_party/libmimalloc-sys", "third_party/winit", "third_party/cpal", "tools/fixtures/paper-trace-mod"]
 members = [
     "crates/horizon-guest-stack",
     "crates/horizon-mod-vocab",
@@ -93,6 +93,7 @@ members = [
     "crates/horizon-shader-api",
     "crates/horizon-release-sign",
     "crates/horizon-mod-deps",
+    "crates/horizon-uwp",
     "xtask",
 ]
 resolver = "2"
@@ -131,6 +132,10 @@ pp-rs = { path = "third_party/pp-rs" }
 # game died before main on CPUs without it (Core 2, #7264; THIRD_PARTY_NOTICES.md). Drop this and
 # the folder once a libmimalloc-sys release has microsoft/mimalloc#1291's fix.
 libmimalloc-sys = { path = "third_party/libmimalloc-sys" }
+# winit 0.30.13 with a CoreWindow UWP platform backend (Xbox Series X|S Dev Mode).
+winit = { path = "third_party/winit" }
+# cpal 0.16.0 with GetCurrentThread() fix for UWP strict handle checking.
+cpal = { path = "third_party/cpal" }
 
 # Line tables keep file:line in backtraces; full debug info made every
 # example and test binary hundreds of megabytes and slow to link.
@@ -198,3 +203,14 @@ inherits = "release"
 lto = false
 codegen-units = 16
 incremental = true
+
+# Maximum-performance release profile for Xbox Series X|S (AMD Zen 2, 5120 MiB RAM).
+[profile.xbox-release]
+inherits = "release"
+opt-level = 3
+debug = false
+overflow-checks = false
+strip = "symbols"
+lto = "thin"
+codegen-units = 16
+incremental = false

@@ -1068,8 +1068,6 @@ dependencies = [
 [[package]]
 name = "cpal"
 version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cbd307f43cc2a697e2d1f8bc7a1d824b5269e052209e28883e5bc04d095aaa3f"
 dependencies = [
  "alsa",
  "coreaudio-rs",
@@ -2825,9 +2823,11 @@ dependencies = [
  "horizon-mod-package",
  "horizon-protocol",
  "horizon-theme",
+ "horizon-threads",
  "horizon-world",
  "serde_json",
  "tempfile",
+ "windows 0.62.2",
  "winresource",
 ]
 
@@ -3622,6 +3622,21 @@ dependencies = [
  "object 0.39.1",
  "rustc-demangle",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "horizon-uwp"
+version = "0.1.0"
+dependencies = [
+ "horizon-system",
+ "horizon-threads",
+ "log",
+ "pollster",
+ "raw-window-handle",
+ "wgpu",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+ "windows-implement",
 ]
 
 [[package]]
@@ -8649,8 +8664,6 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d"
 dependencies = [
  "ahash",
  "android-activity",
@@ -8667,6 +8680,7 @@ dependencies = [
  "dpi",
  "js-sys",
  "libc",
+ "log",
  "memmap2",
  "ndk",
  "objc2 0.5.3",
@@ -8692,6 +8706,9 @@ dependencies = [
  "wayland-protocols-plasma",
  "web-sys",
  "web-time",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+ "windows-implement",
  "windows-sys 0.52.0",
  "x11-dl",
  "x11rb",

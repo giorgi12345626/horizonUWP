@@ -228,7 +228,7 @@ impl PreparedFiles {
         let (source, rest) = rest.split_at(pad(source_len) as usize);
         let (raw_entries, pool) = rest.split_at(index_len as usize);
         if written_root[..root_len as usize]
-            != *fs::canonicalize(root)?.as_os_str().as_encoded_bytes()
+            != *canonicalize_path(root)?.as_os_str().as_encoded_bytes()
             || source[..source_len as usize] != *fs::read(root.join(SOURCE))?
         {
             return Ok(None);
@@ -275,6 +275,35 @@ impl PreparedFiles {
             last = name;
         }
         Ok(Some(files))
+    }
+}
+
+fn canonicalize_path(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(not(target_abi = "uwp"))]
+    {
+        fs::canonicalize(path)
+    }
+    #[cfg(target_abi = "uwp")]
+    {
+        match fs::canonicalize(path) {
+            Ok(p) => Ok(p),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(e),
+            Err(_) => {
+                fs::metadata(path)?;
+                let abs = std::path::absolute(path)?;
+                let mut out = PathBuf::new();
+                for comp in abs.components() {
+                    match comp {
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => {
+                            out.pop();
+                        }
+                        other => out.push(other.as_os_str()),
+                    }
+                }
+                Ok(out)
+            }
+        }
     }
 }
 
@@ -374,7 +403,7 @@ pub fn write(root: &Path) -> io::Result<()> {
 /// asked for. The threads run at normal priority: not for a game being played.
 pub fn write_with_readers(root: &Path, readers: usize) -> io::Result<()> {
     let source = fs::read(root.join(SOURCE))?;
-    let canonical = fs::canonicalize(root)?;
+    let canonical = canonicalize_path(root)?;
     let root_bytes = canonical.as_os_str().as_encoded_bytes();
     let mut files = Vec::new();
     for folder in FOLDERS {

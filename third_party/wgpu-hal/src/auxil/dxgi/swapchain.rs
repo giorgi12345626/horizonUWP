@@ -2,7 +2,9 @@
 //! Windows Vulkan backend's DXGI interop swapchain.
 
 use wgpu_sync::Mutex;
-use windows::Win32::{Foundation, Graphics::Dxgi, System::Threading, UI::WindowsAndMessaging};
+#[cfg(not(target_abi = "uwp"))]
+use windows::Win32::UI::WindowsAndMessaging;
+use windows::Win32::{Foundation, Graphics::Dxgi, System::Threading};
 
 use crate::auxil::dxgi::{dcomp, factory::DxgiFactory};
 
@@ -26,6 +28,9 @@ pub(crate) enum SurfaceTarget {
     SurfaceHandle(Foundation::HANDLE),
     #[cfg(dx12)]
     SwapChainPanel(crate::auxil::dxgi::types::ISwapChainPanelNative),
+    /// UWP CoreWindow (`IUnknown` castable to `ICoreWindow`), lifetime externally managed.
+    #[cfg(dx12)]
+    CoreWindow(windows::core::IUnknown),
 }
 
 // SAFETY: `HWND` and `HANDLE` are identifiers that any thread can use, and any thread can call
@@ -52,7 +57,7 @@ pub(crate) fn supports_allow_tearing(factory: &DxgiFactory) -> bool {
             log::warn!("Unable to check for tearing support: {err}");
             false
         }
-        Ok(()) => true,
+        Ok(()) => allow_tearing.as_bool(),
     }
 }
 
@@ -188,7 +193,8 @@ pub(crate) fn surface_capabilities(
         #[cfg(dx12)]
         SurfaceTarget::Visual(_)
         | SurfaceTarget::SurfaceHandle(_)
-        | SurfaceTarget::SwapChainPanel(_) => false,
+        | SurfaceTarget::SwapChainPanel(_)
+        | SurfaceTarget::CoreWindow(_) => false,
     };
     let composite_alpha_modes = if opaque_only {
         vec![wgt::CompositeAlphaMode::Opaque]
@@ -225,8 +231,16 @@ fn surface_extent(target: &SurfaceTarget) -> Option<wgt::Extent3d> {
         #[cfg(dx12)]
         SurfaceTarget::Visual(_)
         | SurfaceTarget::SurfaceHandle(_)
-        | SurfaceTarget::SwapChainPanel(_) => return None,
+        | SurfaceTarget::SwapChainPanel(_)
+        | SurfaceTarget::CoreWindow(_) => return None,
     };
+    #[cfg(target_abi = "uwp")]
+    {
+        let _ = handle;
+        return None;
+    }
+    #[cfg(not(target_abi = "uwp"))]
+    {
     let mut rect = Default::default();
     if unsafe { WindowsAndMessaging::GetClientRect(handle, &mut rect) }.is_ok() {
         Some(wgt::Extent3d {
@@ -237,5 +251,6 @@ fn surface_extent(target: &SurfaceTarget) -> Option<wgt::Extent3d> {
     } else {
         log::warn!("Unable to get the window client rect");
         None
+    }
     }
 }

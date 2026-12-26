@@ -45,8 +45,13 @@ pub fn open_path(path: &Path) -> io::Result<()> {
     match opener(path)? {
         // ShellExecuteExW with the default verb: `open` only takes its folder shortcut
         // (SHOpenFolderAndSelectItems) for a path that is a directory, never for a URI.
-        #[cfg(windows)]
+        #[cfg(all(windows, not(target_abi = "uwp")))]
         Opener::Shell(uri) => open::that_detached(uri),
+        #[cfg(target_abi = "uwp")]
+        Opener::Shell(_uri) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "opening folders in shell is unavailable on UWP",
+        )),
         #[cfg(not(windows))]
         Opener::Program(program, path) => spawn(program, path.as_os_str()),
     }
@@ -67,8 +72,13 @@ pub fn open_uri(uri: &str) -> io::Result<()> {
             "only http and https URIs can be opened",
         ));
     }
-    #[cfg(windows)]
+    #[cfg(all(windows, not(target_abi = "uwp")))]
     return open::that_detached(uri);
+    #[cfg(target_abi = "uwp")]
+    return Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "opening URIs via ShellExecute is unavailable on UWP",
+    ));
     #[cfg(not(windows))]
     spawn(
         if cfg!(target_os = "macos") {

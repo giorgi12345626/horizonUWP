@@ -59,7 +59,25 @@ pub fn for_pool_with(battery: bool, pool: Pool) -> usize {
         Pool::Jobs => crate::usable_cores(),
         _ => crate::worker_count(),
     };
-    sizing(battery, cores, pool)
+    let n = sizing(battery, cores, pool);
+    // On Xbox UWP (4 physical Zen 2 cores / 8 SMT threads, 5120 MiB RAM), keep
+    // background worker pools bounded so chunk generation, meshing, tick helpers
+    // and save compression do not oversubscribe the 4 physical cores or starve
+    // the Render / Server / DX12 threads.
+    #[cfg(target_abi = "uwp")]
+    {
+        let cap = match pool {
+            Pool::Jobs => cores.div_ceil(2).clamp(1, 5),
+            Pool::TickHelper => cores.div_ceil(2).saturating_sub(1).clamp(1, 3),
+            Pool::ChunkDecoder => 2,
+            Pool::SaveCompression => 2,
+            Pool::Net => 2,
+            Pool::ChunkEncode => cores.div_ceil(2).saturating_sub(1).clamp(1, 3),
+        };
+        return n.min(cap);
+    }
+    #[cfg(not(target_abi = "uwp"))]
+    n
 }
 
 /// [`for_pool_with`] under this process's Battery Mode ([`battery`]).

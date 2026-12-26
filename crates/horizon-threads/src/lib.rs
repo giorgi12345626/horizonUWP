@@ -75,15 +75,16 @@ pub fn far_thread_cap() -> Option<usize> {
 }
 
 fn parse_far_thread_cap(value: Option<String>) -> Option<usize> {
+    let default_cap = cfg!(any(target_os = "android", target_abi = "uwp")).then_some(2);
     match value.as_deref().map(str::trim) {
         Some("off") | Some("0") => None,
         Some(v) => match v.parse::<usize>() {
             // "00" and "+0" are zero too: no cap.
             Ok(0) => None,
             Ok(n) => Some(n),
-            Err(_) => cfg!(target_os = "android").then_some(2),
+            Err(_) => default_cap,
         },
-        None => cfg!(target_os = "android").then_some(2),
+        None => default_cap,
     }
 }
 
@@ -112,7 +113,17 @@ pub fn serial_tick_all() -> bool {
 /// a base M4 (4 performance and 6 efficiency cores) a fast flight's p99 frame went from
 /// 20 ms with 9 workers to 7 ms with 3 (#11294).
 pub fn default_workers() -> usize {
-    workers_for(worker_count(), performance_cores)
+    let base = workers_for(worker_count(), performance_cores);
+    // Xbox Series X|S Dev Mode exposes 4 physical Zen 2 cores / 8 SMT threads
+    // inside a 5120 MiB AppContainer: cap background Jobs workers to half the
+    // logical threads (4 on 8T) so chunk gen/meshing never starves the Render
+    // and integrated Server threads or bloats per-worker scratch memory.
+    #[cfg(target_abi = "uwp")]
+    {
+        return base.min(usable_cores().div_ceil(2).clamp(1, 5));
+    }
+    #[cfg(not(target_abi = "uwp"))]
+    base
 }
 
 /// The cores this process has for its pools: [`worker_count`]'s share, narrowed to

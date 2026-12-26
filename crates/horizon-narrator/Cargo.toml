@@ -10,7 +10,7 @@ description = "The narrator: vanilla's text-to-speech (GameNarrator, com.mojang.
 log = "0.4"
 
 # NarratorWindows: SAPI's SpVoice over COM, the voice the Windows narrator settings pick.
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(all(windows, not(target_abi = "uwp")))'.dependencies]
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Media_Speech", "Win32_System_Com"] }
 
 # NarratorLinux: flite and its cmu_us_kal16 voice, opened at run time as JNA does.

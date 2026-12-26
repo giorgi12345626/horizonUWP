@@ -24,7 +24,26 @@ pub(super) fn read_or_make_uid(folder: &Path) -> Option<u128> {
     // read the same one afterwards.
     let part = folder.join(format!("{UID_FILE}.{made:032x}.tmp"));
     std::fs::write(&part, made.to_be_bytes()).ok()?;
-    let linked = std::fs::hard_link(&part, &file);
+    let linked = match std::fs::hard_link(&part, &file) {
+        #[cfg(target_abi = "uwp")]
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&file)
+                .and_then(|mut dst| {
+                    if let Err(err) = dst.write_all(&made.to_be_bytes()).and_then(|()| dst.sync_all()) {
+                        drop(dst);
+                        let _ = std::fs::remove_file(&file);
+                        Err(err)
+                    } else {
+                        Ok(())
+                    }
+                })
+        }
+        other => other,
+    };
     let _ = std::fs::remove_file(&part);
     match linked {
         Ok(()) => Some(made),

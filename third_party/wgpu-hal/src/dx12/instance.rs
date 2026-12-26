@@ -139,7 +139,31 @@ impl crate::Instance for super::Instance {
                     supports_allow_tearing: self.supports_allow_tearing,
                     swap_chain: RwLock::new(None),
                     options: self.options.clone(),
-                    hdr_source: Some(auxil::dxgi::hdr::DxgiHdrSource::new(handle)),
+                    hdr_source: if cfg!(target_abi = "uwp") {
+                        None
+                    } else {
+                        Some(auxil::dxgi::hdr::DxgiHdrSource::new(handle))
+                    },
+                })
+            }
+            raw_window_handle::RawWindowHandle::WinRt(handle) => {
+                use windows::core::Interface as _;
+                let ptr = handle.core_window.as_ptr();
+                let core_window = unsafe { windows::core::IUnknown::from_raw_borrowed(&ptr) }
+                    .ok_or_else(|| {
+                        crate::InstanceError::new(String::from(
+                            "WinRT CoreWindow pointer is null",
+                        ))
+                    })?
+                    .clone();
+                Ok(super::Surface {
+                    factory: self.factory.clone(),
+                    factory_media: self.factory_media.clone(),
+                    target: SurfaceTarget::CoreWindow(core_window),
+                    supports_allow_tearing: self.supports_allow_tearing,
+                    swap_chain: RwLock::new(None),
+                    options: self.options.clone(),
+                    hdr_source: None,
                 })
             }
             _ => Err(crate::InstanceError::new(format!(

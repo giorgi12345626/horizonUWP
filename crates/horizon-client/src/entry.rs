@@ -199,11 +199,13 @@ pub fn start<G>(
     }
     // Mods' startup bars and lines (`RegistrationContext::progress`), before they register.
     game::startup_progress::install(side == "server");
-    // Mod loading emits refusals; both client and dedicated logs must exist first.
-    let (packages, _loaded_code) = load(&mut native, &launch);
+    // Install crash reporting before mod loading so panics during WASM/native mod load are
+    // captured too (chains the previous hook, keeping `uwp-panic.log` on UWP).
     if !is_convert {
         crash::install(home.clone(), side);
     }
+    // Mod loading emits refusals; both client and dedicated logs must exist first.
+    let (packages, _loaded_code) = load(&mut native, &launch);
     if horizon_world::native_load_hooks::install(
         horizon_world::native_load_hooks::NativeLoadHooks {
             item_ability_default: horizon_items::item_abilities::vanilla_can_perform,

@@ -750,6 +750,16 @@ const BOOT_GLOW: u32 = 0x5AB4FF;
 /// When the first boot frame was drawn: the animation's clock.
 static BOOT_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
+/// Optional live progress bar and stage label drawn on the early boot screen
+/// before `resources/26.4.1` UI assets arrive (uses only bundled Geist fonts
+/// and [`HudAtlas::boot`]).
+#[derive(Clone, Copy, Debug)]
+pub struct BootProgress<'a> {
+    pub label: &'a str,
+    pub fraction: f32,
+    pub detail: Option<&'a str>,
+}
+
 /// The boot screen while the menu is not ready yet: on pure black, the
 /// wordmark decodes from glowing blocks into its letters, left to right, then
 /// cools to white with its tagline (about two seconds, then it holds).
@@ -757,6 +767,19 @@ static BOOT_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock
 /// `root`, starts with the first frame at `volume` (the master volume, 0..1) on the output
 /// named `device` (the player's pick; empty for the system default).
 pub fn draw_boot(atlas: &HudAtlas, batch: &mut HudBatch, volume: f32, root: &Path, device: &str) {
+    draw_boot_with_progress(atlas, batch, volume, root, device, None);
+}
+
+/// Like [`draw_boot`], optionally drawing a TV-safe progress bar and stage label
+/// underneath the wordmark while resources load.
+pub fn draw_boot_with_progress(
+    atlas: &HudAtlas,
+    batch: &mut HudBatch,
+    volume: f32,
+    root: &Path,
+    device: &str,
+    progress: Option<BootProgress<'_>>,
+) {
     let t = BOOT_START
         .get_or_init(|| {
             if volume > 0.0 {
@@ -772,7 +795,7 @@ pub fn draw_boot(atlas: &HudAtlas, batch: &mut HudBatch, volume: f32, root: &Pat
         })
         .elapsed()
         .as_secs_f32();
-    draw_boot_at(atlas, batch, t);
+    draw_boot_at_with_progress(atlas, batch, t, progress);
 }
 
 /// Draws the boot screen on the CPU, for the window while the renderer is still being built.
@@ -855,7 +878,17 @@ impl BootPainter {
 }
 
 /// The boot screen `t` seconds into its animation.
+#[cfg_attr(not(test), allow(dead_code))]
 fn draw_boot_at(atlas: &HudAtlas, batch: &mut HudBatch, t: f32) {
+    draw_boot_at_with_progress(atlas, batch, t, None);
+}
+
+fn draw_boot_at_with_progress(
+    atlas: &HudAtlas,
+    batch: &mut HudBatch,
+    t: f32,
+    progress: Option<BootProgress<'_>>,
+) {
     // Pure black under everything: the frame's panorama (the title artwork
     // once the bundle is in) must not leak through.
     batch.fill(
@@ -957,6 +990,78 @@ fn draw_boot_at(atlas: &HudAtlas, batch: &mut HudBatch, t: f32) {
             alpha(mix(BOOT_GLOW, 0x9BA1A6, tag), tag),
             "Rust based minecraft client",
         );
+    }
+    if let Some(progress) = progress {
+        let vis = smooth(0.15, 0.55, t);
+        if vis > 0.0 {
+            // Keep well inside TV overscan safe margins (8% horizontal and bottom).
+            let safe_x = (ui.w * 0.08).max(40.0);
+            let safe_bottom = (ui.h * 0.08).max(40.0);
+            let max_w = (ui.w - 2.0 * safe_x).max(160.0);
+            let bar_w = (ui.w * 0.36).clamp(220.0, 420.0).min(max_w);
+            let bar_h = 5.0;
+            let bar_r = bar_h / 2.0;
+            let label_size = (small * 0.85).clamp(micro(), 14.0);
+            let label_line = (label_size * 1.45).round();
+            let detail_size = (label_size * 0.88).clamp(micro(), 12.5);
+            let detail_line = (detail_size * 1.45).round();
+            let has_detail = progress.detail.is_some_and(|d| !d.is_empty());
+            let total_h =
+                label_line + 10.0 + bar_h + if has_detail { 8.0 + detail_line } else { 0.0 };
+            let tagline_bottom = top + block;
+            let min_y = tagline_bottom + 24.0;
+            let max_y = (ui.h - safe_bottom - total_h).max(min_y);
+            let block_y = (ui.h - safe_bottom - total_h - 16.0).clamp(min_y, max_y);
+
+            let frac = progress.fraction.clamp(0.0, 1.0);
+            let caption = if frac > 0.005 {
+                format!("{} · {}%", progress.label, (frac * 100.0).round() as u32)
+            } else {
+                progress.label.to_owned()
+            };
+            let fit_label = ui.fit(Face::Mono, label_size, &caption, max_w);
+            ui.text_centered(
+                Face::Mono,
+                fit_label,
+                ui.w / 2.0,
+                block_y,
+                alpha(0xC8CED6, 0.92 * vis),
+                &caption,
+            );
+
+            let bar_x = (ui.w - bar_w) / 2.0;
+            let bar_y = block_y + label_line + 10.0;
+            ui.rounded(bar_x, bar_y, bar_w, bar_h, bar_r, alpha(0xFFFFFF, 0.14 * vis));
+            let fill_color = alpha(mix(BOOT_GLOW, 0xFFFFFF, 0.35), 0.92 * vis);
+            if frac > 0.005 {
+                let fill_w = (bar_w * frac).max(bar_h);
+                ui.rounded(bar_x, bar_y, fill_w, bar_h, bar_r, fill_color);
+            } else {
+                // Smooth ping-pong shimmer while stage 0 prepares the menu bundle.
+                let seg_w = (bar_w * 0.28).max(bar_h * 2.0).min(bar_w);
+                let cycle = (t * 0.55) % 1.0;
+                let u = if cycle < 0.5 {
+                    cycle * 2.0
+                } else {
+                    (1.0 - cycle) * 2.0
+                };
+                let eased = u * u * (3.0 - 2.0 * u);
+                let seg_x = bar_x + (bar_w - seg_w) * eased;
+                ui.rounded(seg_x, bar_y, seg_w, bar_h, bar_r, fill_color);
+            }
+
+            if let Some(detail) = progress.detail.filter(|d| !d.is_empty()) {
+                let fit_detail = ui.fit(Face::Mono, detail_size, detail, max_w);
+                ui.text_centered(
+                    Face::Mono,
+                    fit_detail,
+                    ui.w / 2.0,
+                    bar_y + bar_h + 8.0,
+                    alpha(0x8A9199, 0.85 * vis),
+                    detail,
+                );
+            }
+        }
     }
     ui.finish();
 }

@@ -1,7 +1,9 @@
 //! One checked implementation for config, game bulk data and world bulk data.
 use super::Game;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::fs::{Dir, Metadata, OpenOptions, ReadDir};
+#[cfg(not(target_abi = "uwp"))]
+use cap_std::fs::ReadDir;
+use cap_std::fs::{Dir, Metadata, OpenOptions};
 use mod_api::{
     CONFIG_FILE_MAX, CONFIG_LIST_MAX, ConfigEntry, ConfigEntryKind, ConfigFileError, ConfigFiles,
     ConfigPath, ConfigStat, DATA_FILE_MAX,
@@ -9,7 +11,11 @@ use mod_api::{
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+#[cfg(not(target_abi = "uwp"))]
+use std::io::Write;
+use std::io::{ErrorKind, Read};
+#[cfg(target_abi = "uwp")]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -114,6 +120,7 @@ impl FileRoot {
         }
     }
 
+    #[cfg(not(target_abi = "uwp"))]
     fn create_storage(&self) -> Result<Dir, ConfigFileError> {
         if self.direct_storage && !self.bulk {
             if self.unlinked {
@@ -123,6 +130,15 @@ impl FileRoot {
             return Dir::open_ambient_dir(&self.path, cap_std::ambient_authority()).map_err(io);
         }
         make_child(&self.open()?, self.storage())
+    }
+
+    #[cfg(target_abi = "uwp")]
+    fn storage_path(&self) -> PathBuf {
+        if !self.bulk && self.direct_storage {
+            self.path.clone()
+        } else {
+            self.path.join(self.storage())
+        }
     }
 }
 
@@ -214,6 +230,7 @@ fn open_child(dir: &Dir, name: &str) -> Result<Option<Dir>, ConfigFileError> {
     })
 }
 
+#[cfg(not(target_abi = "uwp"))]
 fn make_child(dir: &Dir, name: &str) -> Result<Dir, ConfigFileError> {
     match dir.create_dir(name) {
         Ok(()) => {}
@@ -221,6 +238,47 @@ fn make_child(dir: &Dir, name: &str) -> Result<Dir, ConfigFileError> {
         Err(e) => return Err(io(e)),
     }
     open_child(dir, name)?.ok_or(ConfigFileError::NotFound)
+}
+
+#[cfg(target_abi = "uwp")]
+fn validate_uwp_segment(segment: &str) -> Result<(), ConfigFileError> {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment.contains(['/', '\\', ':', '\0'])
+    {
+        return Err(ConfigFileError::Io("invalid config path segment".into()));
+    }
+    Ok(())
+}
+
+#[cfg(target_abi = "uwp")]
+fn uwp_checked_meta(path: &Path) -> Result<Option<std::fs::Metadata>, ConfigFileError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(ConfigFileError::Symlink),
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io(e)),
+    }
+}
+
+#[cfg(target_abi = "uwp")]
+fn stat_of_std(meta: &std::fs::Metadata) -> ConfigStat {
+    let modified_millis = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64);
+    let (kind, len) = if meta.is_dir() {
+        (ConfigEntryKind::Folder, 0)
+    } else {
+        (ConfigEntryKind::File, meta.len())
+    };
+    ConfigStat::from(mod_api::__private::built::ConfigStat {
+        kind,
+        len,
+        modified_millis,
+    })
 }
 
 /// Open the configured storage root, then walk mod-chosen names without
@@ -328,10 +386,12 @@ impl Quota {
         Ok(())
     }
 
+    #[cfg(not(target_abi = "uwp"))]
     fn charge_entry(&mut self, meta: &Metadata) -> Result<(), ConfigFileError> {
         self.charge(if meta.is_file() { meta.len().into() } else { 0 }, 1)
     }
 
+    #[cfg(not(target_abi = "uwp"))]
     fn charge_tree(&mut self, dir: Dir) -> Result<(), ConfigFileError> {
         // Iterative depth-first walk: the stack holds only the current path.
         let frame = |dir: Dir| -> Result<(Dir, ReadDir), ConfigFileError> {
@@ -357,6 +417,7 @@ impl Quota {
         Ok(())
     }
 
+    #[cfg(not(target_abi = "uwp"))]
     fn charge_scope(
         &mut self,
         storage: &Dir,
@@ -396,6 +457,70 @@ impl Quota {
                     && matches!(suffix.first(), Some(b'.' | b'-'))
                 {
                     self.charge_entry(&entry.metadata().map_err(io)?)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_abi = "uwp")]
+    fn charge_std_entry(&mut self, meta: &std::fs::Metadata) -> Result<(), ConfigFileError> {
+        self.charge(if meta.is_file() { meta.len().into() } else { 0 }, 1)
+    }
+
+    #[cfg(target_abi = "uwp")]
+    fn charge_std_tree(&mut self, root: PathBuf) -> Result<(), ConfigFileError> {
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).map_err(io)? {
+                let entry = entry.map_err(io)?;
+                let path = entry.path();
+                let meta = std::fs::symlink_metadata(&path).map_err(io)?;
+                self.charge_std_entry(&meta)?;
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    stack.push(path);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_abi = "uwp")]
+    fn charge_std_scope(
+        &mut self,
+        storage: &Path,
+        bulk: bool,
+        mod_id: &str,
+        add_to_storage: bool,
+    ) -> Result<(), ConfigFileError> {
+        let owned_dir = storage.join(mod_id);
+        match std::fs::symlink_metadata(&owned_dir) {
+            Ok(meta) => {
+                self.charge_std_entry(&meta)?;
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    self.charge_std_tree(owned_dir)?;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(io(e)),
+        }
+        if !bulk {
+            let id = mod_id.as_bytes();
+            let scan_limit = SHARED_CONFIG_SCAN_MAX - usize::from(add_to_storage);
+            for (i, entry) in std::fs::read_dir(storage).map_err(io)?.enumerate() {
+                if i == scan_limit {
+                    return Err(ConfigFileError::Io(
+                        "too many entries to check in the shared config directory".into(),
+                    ));
+                }
+                let entry = entry.map_err(io)?;
+                let name = entry.file_name();
+                if let Some((prefix, suffix)) = name.as_encoded_bytes().split_at_checked(id.len())
+                    && prefix.eq_ignore_ascii_case(id)
+                    && matches!(suffix.first(), Some(b'.' | b'-'))
+                {
+                    let meta = std::fs::symlink_metadata(entry.path()).map_err(io)?;
+                    self.charge_std_entry(&meta)?;
                 }
             }
         }
@@ -453,62 +578,210 @@ fn write_for_with_quota(
     // different instances that might name the same directory differently.
     // Account from disk, not from a cache that misses edits or older saves.
     let _write = STORAGE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let storage = root.open_storage()?;
-    let (parents, name) = file
+    #[cfg(target_abi = "uwp")]
+    {
+        write_for_with_quota_uwp(root, file, bytes, mod_id, quota)
+    }
+    #[cfg(not(target_abi = "uwp"))]
+    {
+        let storage = root.open_storage()?;
+        let (parents, name) = file
+            .as_str()
+            .rsplit_once('/')
+            .unwrap_or(("", file.as_str()));
+        let parents = components(root.bulk, mod_id, parents);
+        let mut new_dirs = parents
+            .clone()
+            .take(quota.map_or(usize::MAX, |q| q.entries))
+            .count();
+        if quota.is_some_and(|q| new_dirs == q.entries) {
+            return Err(ConfigFileError::TooLarge);
+        }
+        let mut remaining = parents.peekable();
+        let mut parent = None;
+        while let Some(&part) = remaining.peek() {
+            let Some(dir) = parent.as_ref().or(storage.as_ref()) else {
+                break;
+            };
+            let Some(dir) = open_child(dir, part)? else {
+                break;
+            };
+            parent = Some(dir);
+            remaining.next();
+            new_dirs -= 1;
+        }
+        let old = match parent.as_ref().or(storage.as_ref()) {
+            Some(dir) if new_dirs == 0 => checked_metadata(dir, name)?,
+            _ => None,
+        };
+        if old.as_ref().is_some_and(|meta| !meta.is_file()) {
+            return Err(ConfigFileError::NotAFile);
+        }
+        if let Some(mut quota) = quota {
+            // The scan includes the old file. Credit its length so the final
+            // comparison charges the net change, not the temporary overlap.
+            quota.bytes += u128::from(old.as_ref().map_or(0, Metadata::len));
+            quota.charge(bytes.len() as u128, new_dirs + usize::from(old.is_none()))?;
+            if let Some(storage) = &storage {
+                let add_to_storage = parent.is_none() && old.is_none();
+                quota.charge_scope(storage, root.bulk, mod_id, add_to_storage)?;
+            }
+        }
+
+        let mut directory = match parent.or(storage) {
+            Some(dir) => dir,
+            None => root.create_storage()?,
+        };
+        for part in remaining {
+            directory = make_child(&directory, part)?;
+        }
+        replace(&directory, name, bytes)
+    }
+}
+
+/// UWP AppContainer write path avoiding `cap_std::Dir::{rename,remove_file,create_dir,entries}`
+/// (whose `GetFinalPathNameByHandleW` calls fail with `os error 5` in AppContainer) and
+/// omitting `sync_all()`.
+#[cfg(target_abi = "uwp")]
+fn write_for_with_quota_uwp(
+    root: &FileRoot,
+    file: &ConfigPath,
+    bytes: &[u8],
+    mod_id: &str,
+    quota: Option<Quota>,
+) -> Result<(), ConfigFileError> {
+    if root.unlinked {
+        let Some(meta) = uwp_checked_meta(&root.path)? else {
+            return Err(ConfigFileError::NotFound);
+        };
+        if !meta.is_dir() {
+            return Err(ConfigFileError::NotAFile);
+        }
+    }
+    let storage_path = root.storage_path();
+    let storage_exists = match uwp_checked_meta(&storage_path)? {
+        Some(meta) if meta.is_dir() => true,
+        Some(_) => return Err(ConfigFileError::NotAFile),
+        None => false,
+    };
+    let (parents_str, name) = file
         .as_str()
         .rsplit_once('/')
         .unwrap_or(("", file.as_str()));
-    let parents = components(root.bulk, mod_id, parents);
+    validate_uwp_segment(name)?;
+    let parents: Vec<&str> = components(root.bulk, mod_id, parents_str).collect();
+    for &part in &parents {
+        validate_uwp_segment(part)?;
+    }
     let mut new_dirs = parents
-        .clone()
-        .take(quota.map_or(usize::MAX, |q| q.entries))
-        .count();
+        .len()
+        .min(quota.map_or(usize::MAX, |q| q.entries));
     if quota.is_some_and(|q| new_dirs == q.entries) {
         return Err(ConfigFileError::TooLarge);
     }
-    let mut remaining = parents.peekable();
-    let mut parent = None;
-    while let Some(&part) = remaining.peek() {
-        let Some(dir) = parent.as_ref().or(storage.as_ref()) else {
-            break;
-        };
-        let Some(dir) = open_child(dir, part)? else {
-            break;
-        };
-        parent = Some(dir);
-        remaining.next();
-        new_dirs -= 1;
+    let mut current = storage_path.clone();
+    let mut existing_parents = 0usize;
+    if storage_exists {
+        for &part in &parents {
+            let next = current.join(part);
+            match uwp_checked_meta(&next)? {
+                Some(meta) if meta.is_dir() => {
+                    current = next;
+                    existing_parents += 1;
+                    new_dirs = new_dirs.saturating_sub(1);
+                }
+                Some(_) => return Err(ConfigFileError::NotAFile),
+                None => break,
+            }
+        }
     }
-    let old = match parent.as_ref().or(storage.as_ref()) {
-        Some(dir) if new_dirs == 0 => checked_metadata(dir, name)?,
-        _ => None,
+    let old = if storage_exists && existing_parents == parents.len() {
+        uwp_checked_meta(&current.join(name))?
+    } else {
+        None
     };
     if old.as_ref().is_some_and(|meta| !meta.is_file()) {
         return Err(ConfigFileError::NotAFile);
     }
     if let Some(mut quota) = quota {
-        // The scan includes the old file. Credit its length so the final
-        // comparison charges the net change, not the temporary overlap.
-        quota.bytes += u128::from(old.as_ref().map_or(0, Metadata::len));
+        quota.bytes += u128::from(old.as_ref().map_or(0, std::fs::Metadata::len));
         quota.charge(bytes.len() as u128, new_dirs + usize::from(old.is_none()))?;
-        if let Some(storage) = &storage {
-            let add_to_storage = parent.is_none() && old.is_none();
-            quota.charge_scope(storage, root.bulk, mod_id, add_to_storage)?;
+        if storage_exists {
+            let add_to_storage = parents.is_empty() && old.is_none();
+            quota.charge_std_scope(&storage_path, root.bulk, mod_id, add_to_storage)?;
         }
     }
-
-    let mut directory = match parent.or(storage) {
-        Some(dir) => dir,
-        None => root.create_storage()?,
-    };
-    for part in remaining {
-        directory = make_child(&directory, part)?;
+    if !storage_exists {
+        std::fs::create_dir_all(&storage_path).map_err(io)?;
     }
-    replace(&directory, name, bytes)
+    for &part in &parents[existing_parents..] {
+        current.push(part);
+        match std::fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(io(e)),
+        }
+        let Some(meta) = uwp_checked_meta(&current)? else {
+            return Err(ConfigFileError::NotFound);
+        };
+        if !meta.is_dir() {
+            return Err(ConfigFileError::NotAFile);
+        }
+    }
+    replace_uwp(&current, name, bytes)
+}
+
+#[cfg(target_abi = "uwp")]
+fn replace_uwp(target_dir: &Path, name: &str, bytes: &[u8]) -> Result<(), ConfigFileError> {
+    validate_uwp_segment(name)?;
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let temp = format!(
+        "{name}.{}-{}.tmp",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    );
+    let temp_path = target_dir.join(&temp);
+    let target_path = target_dir.join(name);
+    if let Some(meta) = uwp_checked_meta(&target_path)?
+        && !meta.is_file()
+    {
+        return Err(ConfigFileError::NotAFile);
+    }
+    if let Err(err) = std::fs::write(&temp_path, bytes) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(io(err));
+    }
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match std::fs::rename(&temp_path, &target_path) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(err) if err.kind() == ErrorKind::PermissionDenied && attempt < 2 => {
+                if attempt == 1 && uwp_checked_meta(&target_path)?.is_some_and(|m| m.is_file()) {
+                    let _ = std::fs::remove_file(&target_path);
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                last_err = Some(err);
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(io(err));
+    }
+    Ok(())
 }
 
 /// Written beside the file, then renamed over it. The temporary name starts
 /// with the file's own and is hidden by `list`, but not by quota accounting.
+#[cfg(not(target_abi = "uwp"))]
 fn replace(directory: &Dir, name: &str, bytes: &[u8]) -> Result<(), ConfigFileError> {
     static WRITES: AtomicU64 = AtomicU64::new(0);
     let temp = format!(
@@ -543,43 +816,108 @@ fn list(
     {
         return Err(ConfigFileError::InvalidPage);
     }
-    let (parent, name, meta) = resolve(root, folder)?;
-    if !meta.is_dir() {
-        return Err(ConfigFileError::NotAFolder);
-    }
-    let directory = parent.open_dir_nofollow(name).map_err(io)?;
-    // Keep only the next bounded page, not every tile in the directory.
-    let mut entries = BTreeMap::new();
-    for entry in directory.entries().map_err(io)? {
-        let entry = entry.map_err(io)?;
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
+    #[cfg(target_abi = "uwp")]
+    {
+        let mod_id = calling_mod(root, folder)?;
+        let mut dir = root.storage_path();
+        if root.unlinked && !uwp_checked_meta(&root.path)?.is_some_and(|m| m.is_dir()) {
+            return Err(ConfigFileError::NotFound);
+        }
+        let Some(storage_meta) = uwp_checked_meta(&dir)? else {
+            return Err(ConfigFileError::NotFound);
         };
-        if after.is_some_and(|cursor| name.as_str() <= cursor)
-            || is_write_temp(&name)
-            || !ConfigPath::is_valid_name(&name)
-            || (entries.len() == limit as usize
-                && entries
-                    .last_key_value()
-                    .is_some_and(|(last, _)| &name >= last))
-        {
-            continue;
+        if !storage_meta.is_dir() {
+            return Err(ConfigFileError::NotAFolder);
         }
-        let meta = directory.symlink_metadata(&name).map_err(io)?;
-        if !meta.is_file() && !meta.is_dir() {
-            continue;
+        let mut saw_part = false;
+        for part in components(root.bulk, mod_id, folder.as_str()) {
+            validate_uwp_segment(part)?;
+            saw_part = true;
+            dir.push(part);
+            let Some(meta) = uwp_checked_meta(&dir)? else {
+                return Err(ConfigFileError::NotFound);
+            };
+            if !meta.is_dir() {
+                return Err(ConfigFileError::NotAFolder);
+            }
         }
-        entries.insert(name, stat_of(&meta));
-        if entries.len() > limit as usize {
-            entries.pop_last();
+        if !saw_part {
+            return Err(ConfigFileError::NotOwned);
         }
+        let mut entries = BTreeMap::new();
+        for entry in std::fs::read_dir(&dir).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if after.is_some_and(|cursor| name.as_str() <= cursor)
+                || is_write_temp(&name)
+                || !ConfigPath::is_valid_name(&name)
+                || (entries.len() == limit as usize
+                    && entries
+                        .last_key_value()
+                        .is_some_and(|(last, _)| &name >= last))
+            {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(dir.join(&name)) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || (!meta.is_file() && !meta.is_dir()) {
+                continue;
+            }
+            entries.insert(name, stat_of_std(&meta));
+            if entries.len() > limit as usize {
+                entries.pop_last();
+            }
+        }
+        Ok(entries
+            .into_iter()
+            .map(|(name, stat)| {
+                ConfigEntry::from(mod_api::__private::built::ConfigEntry { name, stat })
+            })
+            .collect())
     }
-    Ok(entries
-        .into_iter()
-        .map(|(name, stat)| {
-            ConfigEntry::from(mod_api::__private::built::ConfigEntry { name, stat })
-        })
-        .collect())
+    #[cfg(not(target_abi = "uwp"))]
+    {
+        let (parent, name, meta) = resolve(root, folder)?;
+        if !meta.is_dir() {
+            return Err(ConfigFileError::NotAFolder);
+        }
+        let directory = parent.open_dir_nofollow(name).map_err(io)?;
+        // Keep only the next bounded page, not every tile in the directory.
+        let mut entries = BTreeMap::new();
+        for entry in directory.entries().map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if after.is_some_and(|cursor| name.as_str() <= cursor)
+                || is_write_temp(&name)
+                || !ConfigPath::is_valid_name(&name)
+                || (entries.len() == limit as usize
+                    && entries
+                        .last_key_value()
+                        .is_some_and(|(last, _)| &name >= last))
+            {
+                continue;
+            }
+            let meta = directory.symlink_metadata(&name).map_err(io)?;
+            if !meta.is_file() && !meta.is_dir() {
+                continue;
+            }
+            entries.insert(name, stat_of(&meta));
+            if entries.len() > limit as usize {
+                entries.pop_last();
+            }
+        }
+        Ok(entries
+            .into_iter()
+            .map(|(name, stat)| {
+                ConfigEntry::from(mod_api::__private::built::ConfigEntry { name, stat })
+            })
+            .collect())
+    }
 }
 
 fn stat(root: &FileRoot, path: &ConfigPath) -> Result<Option<ConfigStat>, ConfigFileError> {
@@ -602,11 +940,51 @@ fn delete_for(root: &FileRoot, file: &ConfigPath, mod_id: &str) -> Result<(), Co
         return Err(ConfigFileError::NotAFile);
     }
     let _lock = STORAGE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let (directory, name, meta) = resolve_for(root, file, mod_id)?;
-    if !meta.is_file() {
-        return Err(ConfigFileError::NotAFile);
+    #[cfg(target_abi = "uwp")]
+    {
+        check_ownership(root, file, mod_id)?;
+        let mut target = root.storage_path();
+        if root.unlinked && !uwp_checked_meta(&root.path)?.is_some_and(|m| m.is_dir()) {
+            return Err(ConfigFileError::NotFound);
+        }
+        let Some(storage_meta) = uwp_checked_meta(&target)? else {
+            return Err(ConfigFileError::NotFound);
+        };
+        if !storage_meta.is_dir() {
+            return Err(ConfigFileError::NotAFile);
+        }
+        let mut parts = components(root.bulk, mod_id, file.as_str()).peekable();
+        let mut saw_part = false;
+        while let Some(part) = parts.next() {
+            validate_uwp_segment(part)?;
+            saw_part = true;
+            target.push(part);
+            let Some(meta) = uwp_checked_meta(&target)? else {
+                return Err(ConfigFileError::NotFound);
+            };
+            if parts.peek().is_none() {
+                if !meta.is_file() {
+                    return Err(ConfigFileError::NotAFile);
+                }
+                return std::fs::remove_file(&target).map_err(io);
+            }
+            if !meta.is_dir() {
+                return Err(ConfigFileError::NotAFile);
+            }
+        }
+        if !saw_part {
+            return Err(ConfigFileError::NotOwned);
+        }
+        Err(ConfigFileError::NotFound)
     }
-    directory.remove_file(name).map_err(io)
+    #[cfg(not(target_abi = "uwp"))]
+    {
+        let (directory, name, meta) = resolve_for(root, file, mod_id)?;
+        if !meta.is_file() {
+            return Err(ConfigFileError::NotAFile);
+        }
+        directory.remove_file(name).map_err(io)
+    }
 }
 
 impl GameConfigFiles {

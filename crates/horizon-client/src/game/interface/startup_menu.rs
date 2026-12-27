@@ -510,12 +510,18 @@ pub(super) fn spawn_loader(
         .name("resource-loader".into())
         .spawn(move || {
             let mut pack_error = None;
+            let root_at = Instant::now();
             let root =
                 packs::startup_root(&vanilla_root, &settings.resource_packs, &[], &mod_sources)
                     .or_else(|error| {
                         pack_error = Some(error.to_string());
                         mods::content_root(&vanilla_root, &mod_sources)
                     });
+            log::info!(
+                "Horizon startup [resources]: root/packs prepared in {} ms (elapsed {} ms)",
+                root_at.elapsed().as_millis(),
+                started.elapsed().as_millis(),
+            );
             let result = root
                 .and_then(|root| {
                     let prepared = root.prepared().to_path_buf();
@@ -1555,13 +1561,30 @@ impl Loading {
     pub(super) fn draw_menu(&mut self, batch: &mut HudBatch) {
         let Some(gui) = &self.gui else {
             // The pack's screens do not exist yet: the boot screen's animated
-            // wordmark holds the window while they load.
-            horizon_client::ui_theme::draw_boot(
+            // wordmark holds the window while they load, showing live stage progress.
+            let (_, stage_line, stage_fraction) = self.progress.checkpoint();
+            let (mod_bars, mod_lines) = super::startup_progress::shown();
+            let (label, fraction, detail) =
+                if let Some((bar_label, bar_fraction)) = mod_bars.first() {
+                    (bar_label.as_str(), *bar_fraction, Some(stage_line))
+                } else {
+                    (
+                        stage_line,
+                        stage_fraction,
+                        mod_lines.last().map(String::as_str),
+                    )
+                };
+            horizon_client::ui_theme::draw_boot_with_progress(
                 &self.boot,
                 batch,
                 self.boot_volume(),
                 &self.vanilla_root,
                 &self.settings.sound_device,
+                Some(horizon_client::ui_theme::BootProgress {
+                    label,
+                    fraction,
+                    detail,
+                }),
             );
             return;
         };

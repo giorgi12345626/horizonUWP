@@ -1312,12 +1312,26 @@ impl WasmMod {
 
     /// Links `members` into one group. `uses` names every call their sources use
     /// ([`crate::calls::check`]); without it any changed call refuses them.
+    #[cfg_attr(not(any(test, feature = "runtime-fixture")), allow(dead_code))]
     pub(crate) fn instantiate_using(
         engine: &Engine,
         memory_mib: u32,
         members: &[Member<'_>],
         cache: Option<&crate::module_cache::ModuleCache>,
         uses: Option<&horizon_mod_package::manifest::UsedCalls>,
+    ) -> Result<Vec<Self>, Refusal> {
+        Self::instantiate_using_with_std(engine, memory_mib, members, cache, uses, None)
+    }
+
+    /// Like [`Self::instantiate_using`], reusing a cached `libstd.so` [`crate::link::Layout`]
+    /// across groups in one load pass.
+    pub(crate) fn instantiate_using_with_std(
+        engine: &Engine,
+        memory_mib: u32,
+        members: &[Member<'_>],
+        cache: Option<&crate::module_cache::ModuleCache>,
+        uses: Option<&horizon_mod_package::manifest::UsedCalls>,
+        prepared_std: Option<&mut Option<crate::link::Layout>>,
     ) -> Result<Vec<Self>, Refusal> {
         horizon_guest_stack::check_current().map_err(|error| Refusal::Runtime(error.into()))?;
         std::sync::LazyLock::force(&EXPORT_NAMES);
@@ -1427,8 +1441,9 @@ impl WasmMod {
                 }
             }
         };
-        let mut group = Group::link_cached_with(store, members, cache, compiled, resolve)
-            .map_err(|error| denied.take().unwrap_or_else(|| Refusal::from_link(error)))?;
+        let mut group =
+            Group::link_cached_with_std(store, members, cache, prepared_std, compiled, resolve)
+                .map_err(|error| denied.take().unwrap_or_else(|| Refusal::from_link(error)))?;
         let _epoch_guard = epoch_guard;
         group.store.data_mut().memory = Some(group.memory);
         let mut exports = Vec::new();

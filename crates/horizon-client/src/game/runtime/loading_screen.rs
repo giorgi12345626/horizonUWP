@@ -195,6 +195,7 @@ impl Loading {
             .map_or([1280, 720], |o| o.window_size)
             .map(f64::from);
         self.fullscreen = horizon_client::window::FullscreenState::new(fullscreen);
+        let window_at = Instant::now();
         let window_step = startup::step("window.create");
         let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
         let size = winit::dpi::LogicalSize::new(size[0], size[1]).into();
@@ -208,6 +209,7 @@ impl Loading {
             }
         };
         drop(window_step);
+        let win_ms = window_at.elapsed().as_millis();
         // The renderer takes seconds to build and winit's window sits white
         // until the first frame presents, so a thread draws the boot animation
         // on the CPU until the wgpu frames carry it on. GDI is unsafe:
@@ -253,6 +255,7 @@ impl Loading {
         };
         #[cfg(not(windows))]
         let window = window.into();
+        let boot_gpu_at = Instant::now();
         let boot_step = startup::step("renderer.boot");
         let renderer = loading_renderer(
             window,
@@ -272,6 +275,12 @@ impl Loading {
             Ok(r) => {
                 self.window = Some(r.surface_window().clone());
                 self.renderer = Some(r);
+                log::info!(
+                    "Horizon startup [boot-gpu]: window {} ms, boot renderer {} ms (elapsed {} ms)",
+                    win_ms,
+                    boot_gpu_at.elapsed().as_millis(),
+                    self.started.elapsed().as_millis(),
+                );
             }
             Err(e) => {
                 self.error = Some(e);
@@ -500,6 +509,12 @@ impl Loading {
         if let Some(renderer) = &mut self.renderer {
             match renderer.render(&frame) {
                 Ok(true) if self.gui.is_some() && self.menu.pending.is_none() => {
+                    if !self.title_drawn {
+                        log::info!(
+                            "Horizon startup [main-menu]: first title frame presented after {} ms",
+                            self.started.elapsed().as_millis(),
+                        );
+                    }
                     self.title_drawn = true;
                 }
                 Ok(_) => {}

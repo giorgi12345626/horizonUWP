@@ -1081,6 +1081,7 @@ fn load_with_cache(
             return loaded;
         }
     };
+    let mut prepared_std: Option<link::Layout> = None;
     for indices in groups {
         let mut members = vec![link::Member {
             name: "libstd.so",
@@ -1102,8 +1103,15 @@ fn load_with_cache(
         let result = group_memory(&manifests, memory_cap_mib)
             .and_then(|memory_mib| {
                 let used = group_uses(uses, manifests.iter().map(|(_, m)| m.id.as_str()));
-                WasmMod::instantiate_using(&engine, memory_mib, &members, cache, used.as_ref())
-                    .map_err(|why| unresolved_across_targets(why, &manifests, native, side))
+                WasmMod::instantiate_using_with_std(
+                    &engine,
+                    memory_mib,
+                    &members,
+                    cache,
+                    used.as_ref(),
+                    Some(&mut prepared_std),
+                )
+                .map_err(|why| unresolved_across_targets(why, &manifests, native, side))
             })
             .and_then(|mods| {
                 if mods.len() != indices.len() {

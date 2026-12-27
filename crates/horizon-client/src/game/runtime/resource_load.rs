@@ -186,6 +186,8 @@ pub(super) struct GameplayTables {
     pub(super) facts: BlockFacts,
     pub(super) light: LightTables,
     pub(super) motion: MotionResources,
+    pub(super) facts_ms: u128,
+    pub(super) facts_snapshot: bool,
 }
 
 /// `occlusion.nbt`, read once: the face visibility and the light tables both
@@ -222,6 +224,7 @@ pub(super) fn load_core(
     progress: &Progress,
     launch_world: Option<&str>,
 ) -> std::result::Result<std::result::Result<CoreTables, String>, String> {
+    let core_at = Instant::now();
     let role = load_role.execution;
     let root = resources.prepared();
     let headless = !role.is_client();
@@ -231,7 +234,7 @@ pub(super) fn load_core(
     // read and the block facts; on a cold cache that read was most of a
     // second on the critical path, and warm it is still ~30 ms.
     // A server draws nothing and parses no models, so it skips this.
-    let (assets, parsed_models, entity_models) = std::thread::scope(|scope| {
+    let (assets, assets_ms, parsed_models, entity_models) = std::thread::scope(|scope| {
         let models = (parallel && !headless).then(|| {
             scope.spawn(|| {
                 let _step = startup::step("core.models_parse");
@@ -245,10 +248,12 @@ pub(super) fn load_core(
                 })
             })
         });
+        let assets_at = Instant::now();
         let assets = startup::time("core.assets", || Assets::load(root));
+        let assets_ms = assets_at.elapsed().as_millis();
         let models = models.map(|m| m.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
         let entity_models = entity_models.and_then(|step| step.join()).map(Arc::new);
-        (assets, models, entity_models)
+        (assets, assets_ms, models, entity_models)
     });
     let assets = match assets {
         Ok(assets) => assets,
@@ -269,6 +274,7 @@ pub(super) fn load_core(
                 // A server reads no block sprites' pixels, which only the
                 // renderer draws (32 MB).
                 let parsed_models = parsed_models;
+                let sprites_at = Instant::now();
                 let render = startup::time("core.block_models_sprites", || {
                     if headless {
                         assets.reload_for_server(resources)
@@ -279,6 +285,7 @@ pub(super) fn load_core(
                     }
                 })
                 .map_err(|e| e.to_string())?;
+                let sprites_ms = sprites_at.elapsed().as_millis();
                 let library = render.model_library.clone();
                 let item_defaults = startup::time("core.item_defaults", || {
                     horizon_world::item_defaults::shared(root)
@@ -300,7 +307,7 @@ pub(super) fn load_core(
                     }
                 })
                 .map_err(|e| e.to_string());
-                Ok((render, item_renderer, item_defaults))
+                Ok((render, item_renderer, item_defaults, sprites_ms))
             });
             // Nor the face visibility the mesher and the block entity
             // renderer cull with (19 MB).
@@ -361,12 +368,24 @@ pub(super) fn load_core(
         },
     );
     // The packs' failure first: it rolls back whatever else failed.
-    let (render, item_renderer, item_defaults) = match render {
+    let (render, item_renderer, item_defaults, sprites_ms) = match render {
         Ok(render) => render,
         Err(e) => return Ok(Err(e)),
     };
     let gameplay = gameplay?;
     progress.set(3);
+    log::info!(
+        "Horizon startup [core]: total {} ms (blocks/states {} ms, block_facts {} ms [{}], block_sprites/atlas {} ms)",
+        core_at.elapsed().as_millis(),
+        assets_ms,
+        gameplay.facts_ms,
+        if gameplay.facts_snapshot {
+            "snapshot"
+        } else {
+            "parsed"
+        },
+        sprites_ms,
+    );
     Ok(Ok(CoreTables {
         item_data,
         item_defaults,
@@ -390,11 +409,12 @@ pub(super) fn gameplay_tables(
     progress: &Progress,
     occlusion: &SharedOcclusion,
 ) -> std::result::Result<GameplayTables, String> {
+    let facts_at = Instant::now();
     let facts_step = startup::step("core.block_facts");
     // The game folder's snapshot when it matches this build and these
     // sources: parsing the two documents below is most of this step.
-    let (facts, behaviour_sources) = match BlockFacts::load_snapshot(root, assets.registry) {
-        Some(facts) => (facts, None),
+    let (facts, behaviour_sources, facts_snapshot) = match BlockFacts::load_snapshot(root, assets.registry) {
+        Some(facts) => (facts, None, true),
         None => {
             // Stamps of the sources before they are read, so the background
             // snapshot store can skip its write if they change under the
@@ -413,10 +433,11 @@ pub(super) fn gameplay_tables(
             if let Some(stamps_before) = &stamps_before {
                 facts.store_snapshot(root, assets.registry, stamps_before);
             }
-            (facts, Some((behaviour_json, gameplay_projection)))
+            (facts, Some((behaviour_json, gameplay_projection)), false)
         }
     };
     drop(facts_step);
+    let facts_ms = facts_at.elapsed().as_millis();
     progress.set(2);
     let (light, motion) = std::thread::scope(|scope| {
         let light = Step::spawn(scope, parallel, "light", || {
@@ -486,6 +507,8 @@ pub(super) fn gameplay_tables(
         motion: motion?,
         behaviour_sources,
         facts,
+        facts_ms,
+        facts_snapshot,
     })
 }
 
@@ -774,7 +797,17 @@ pub(super) fn load_resources_with_source(
                     )
                 })
             });
-            let ui = load_ui(resolved.source()).map(|ui| offer(ui, &root, resolved.source()));
+            let ui_at = Instant::now();
+            let ui = load_ui(resolved.source()).map(|ui| {
+                if menu {
+                    log::info!(
+                        "Horizon startup [ui-atlas]: menu atlas & panorama built in {} ms (elapsed {} ms)",
+                        ui_at.elapsed().as_millis(),
+                        started.elapsed().as_millis(),
+                    );
+                }
+                offer(ui, &root, resolved.source())
+            });
             (ui, core.join())
         });
         let failure = match (ui, core) {
@@ -822,6 +855,7 @@ pub(super) fn load_resources_with_source(
                 facts,
                 light,
                 motion,
+                ..
             },
         biomes,
         environment,

@@ -210,9 +210,22 @@ impl<T: 'static> Group<T> {
     /// `compiled` runs once every member is compiled, before any import is resolved or any
     /// guest code runs.
     pub(crate) fn link_cached_with(
+        store: Store<T>,
+        members: &[Member<'_>],
+        cache: Option<&crate::module_cache::ModuleCache>,
+        compiled: impl FnOnce(&mut Store<T>),
+        host: impl FnMut(&mut Store<T>, &str, &str) -> Option<Extern>,
+    ) -> Result<Self, LinkError> {
+        Self::link_cached_with_std(store, members, cache, None, compiled, host)
+    }
+
+    /// Like [`Self::link_cached_with`], reusing one compiled [`Layout`] (and its [`Module`]) for
+    /// `"libstd.so"` across all dependency groups loaded in the same pass.
+    pub(crate) fn link_cached_with_std(
         mut store: Store<T>,
         members: &[Member<'_>],
         cache: Option<&crate::module_cache::ModuleCache>,
+        mut prepared_std: Option<&mut Option<Layout>>,
         compiled: impl FnOnce(&mut Store<T>),
         mut host: impl FnMut(&mut Store<T>, &str, &str) -> Option<Extern>,
     ) -> Result<Self, LinkError> {
@@ -220,7 +233,21 @@ impl<T: 'static> Group<T> {
         let engine = store.engine();
         let mut parsed = Vec::with_capacity(members.len());
         for member in members {
-            parsed.push(Layout::read(engine, member, cache)?);
+            let layout = if member.name == "libstd.so"
+                && let Some(slot) = prepared_std.as_deref_mut()
+            {
+                match slot {
+                    Some(cached) => cached.clone(),
+                    None => {
+                        let read = Layout::read(engine, member, cache)?;
+                        *slot = Some(read.clone());
+                        read
+                    }
+                }
+            } else {
+                Layout::read(engine, member, cache)?
+            };
+            parsed.push(layout);
         }
         compiled(&mut store);
         let mut next = STACK;
@@ -591,7 +618,8 @@ impl<T: 'static> Group<T> {
 }
 
 /// A member read: its module, what it asks for, and where the group put it.
-struct Layout {
+#[derive(Clone)]
+pub(crate) struct Layout {
     module: Module,
     info: wasmparser::MemInfo,
     got_funcs: u64,

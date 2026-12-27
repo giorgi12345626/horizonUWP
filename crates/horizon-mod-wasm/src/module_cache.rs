@@ -38,6 +38,7 @@ pub(crate) struct ModuleCache {
     #[cfg(windows)]
     folder: Option<windows::Folder>,
     pub(super) disabled: Option<String>,
+    #[cfg_attr(target_abi = "uwp", allow(dead_code))]
     warned: AtomicBool,
     pub(crate) budget: crate::compile_budget::CompileBudget,
     #[cfg(test)]
@@ -260,6 +261,9 @@ impl ModuleCache {
         self.compiles.fetch_add(1, Ordering::Relaxed);
         let module = Module::new(engine, bytes)?;
         if let Err(why) = self.write(&path, &module) {
+            #[cfg(target_abi = "uwp")]
+            log::warn!("wasm module cache write {}: {why}", path.display());
+            #[cfg(not(target_abi = "uwp"))]
             log::debug!("wasm module cache write {}: {why}", path.display());
         }
         Ok((module, Source::Compiled))
@@ -270,29 +274,68 @@ impl ModuleCache {
     }
 
     fn load_cached(&self, engine: &Engine, path: &Path) -> Option<Module> {
-        #[cfg(windows)]
-        let entry = self.folder.as_ref()?.trusted_entry(path.file_name()?);
-        #[cfg(not(windows))]
-        let entry = trusted_entry(path);
-        match entry {
-            Ok(file) => {
-                // SAFETY: the opened regular file has one link and grants write access
-                // only to trusted principals (the user and, on Windows, SYSTEM and
-                // Administrators). Windows anchors opens to the audited folder and
-                // excludes concurrent writers. This is the handle we checked. Cache
-                // writers publish new files by rename, preserving live mappings.
-                // Wasmtime checks format and engine compatibility.
-                match unsafe { Module::deserialize_open_file(engine, file) } {
-                    Ok(module) => return Some(module),
-                    Err(why) => self.warn_once(path, &why),
+        #[cfg(target_abi = "uwp")]
+        {
+            let name = path.file_name()?;
+            let folder = self.folder.as_ref()?;
+            let bytes = match folder.read_bytes(name) {
+                Ok(bytes) => bytes,
+                Err(why) if why.kind() == io::ErrorKind::NotFound => return None,
+                Err(why) => {
+                    log::warn!(
+                        "wasm module cache read {}: {why}; removing entry and recompiling",
+                        path.display()
+                    );
+                    folder.remove_entry(name);
+                    return None;
+                }
+            };
+            // SAFETY: On UWP AppContainer, `LocalState\.horizon-cache\wasm` is private to this
+            // package sandbox and filenames embed `ENGINE_CONFIG`, `THREADS`, stack bounds,
+            // `engine.precompile_compatibility_hash()`, and the SHA-256 of the source `.wasm`
+            // bytes. UWP targets `pulley64` (`SH_WASMTIME_NOT_EXECUTED`), so `Module::deserialize`
+            // copies into anonymous `VirtualAlloc` memory and publishes it `PAGE_READONLY` (never
+            // `PAGE_EXECUTE_READ`, no file-backed mmap) after verifying Wasmtime's format header
+            // and engine compatibility hash.
+            match unsafe { Module::deserialize(engine, &bytes) } {
+                Ok(module) => Some(module),
+                Err(why) => {
+                    log::warn!(
+                        "wasm module cache deserialize {}: {why}; removing corrupt entry and recompiling",
+                        path.display()
+                    );
+                    folder.remove_entry(name);
+                    None
                 }
             }
-            Err(why) if why.kind() == io::ErrorKind::NotFound => {}
-            Err(why) => self.warn_once(path, &why),
         }
-        None
+        #[cfg(not(target_abi = "uwp"))]
+        {
+            #[cfg(windows)]
+            let entry = self.folder.as_ref()?.trusted_entry(path.file_name()?);
+            #[cfg(not(windows))]
+            let entry = trusted_entry(path);
+            match entry {
+                Ok(file) => {
+                    // SAFETY: the opened regular file has one link and grants write access
+                    // only to trusted principals (the user and, on Windows, SYSTEM and
+                    // Administrators). Windows anchors opens to the audited folder and
+                    // excludes concurrent writers. This is the handle we checked. Cache
+                    // writers publish new files by rename, preserving live mappings.
+                    // Wasmtime checks format and engine compatibility.
+                    match unsafe { Module::deserialize_open_file(engine, file) } {
+                        Ok(module) => return Some(module),
+                        Err(why) => self.warn_once(path, &why),
+                    }
+                }
+                Err(why) if why.kind() == io::ErrorKind::NotFound => {}
+                Err(why) => self.warn_once(path, &why),
+            }
+            None
+        }
     }
 
+    #[cfg_attr(target_abi = "uwp", allow(dead_code))]
     fn warn_once(&self, path: &Path, why: &dyn std::fmt::Display) {
         if !self.warned.swap(true, Ordering::Relaxed) {
             log::warn!(

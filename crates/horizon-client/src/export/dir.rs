@@ -4,7 +4,9 @@ use crate::file_id::valid_export_name;
 use cap_fs_ext::DirExt;
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
-use cap_std::fs::{Dir, DirBuilder, OpenOptions};
+#[cfg(not(target_abi = "uwp"))]
+use cap_std::fs::DirBuilder;
+use cap_std::fs::{Dir, OpenOptions};
 use serde::Serialize;
 use std::fmt;
 use std::fs::File;
@@ -48,6 +50,7 @@ pub struct ExportFolder {
 pub(super) struct ExportDestination<'a> {
     exports: Dir,
     path: PathBuf,
+    #[cfg_attr(target_abi = "uwp", allow(dead_code))]
     name: &'a str,
 }
 
@@ -137,39 +140,98 @@ impl<'a> ExportDestination<'a> {
             return Err(DirError::InvalidName);
         }
 
-        let game_path = game_dir.canonicalize().map_err(DirError::Folder)?;
-        let game =
-            Dir::open_ambient_dir(&game_path, ambient_authority()).map_err(DirError::Folder)?;
-        match game.create_dir(EXPORTS) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(DirError::Folder(err)),
+        #[cfg(target_abi = "uwp")]
+        {
+            let game_path = std::path::absolute(game_dir).map_err(DirError::Folder)?;
+            let exports_path = game_path.join(EXPORTS);
+            match std::fs::create_dir(&exports_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(DirError::Folder(err)),
+            }
+            let meta = std::fs::symlink_metadata(&exports_path).map_err(DirError::Folder)?;
+            if !meta.is_dir() || crate::file_id::reparse_point(&meta) {
+                return Err(DirError::Folder(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "exports directory is not a plain directory",
+                )));
+            }
+            Ok(Self {
+                exports: Dir::open_ambient_dir(&exports_path, ambient_authority())
+                    .map_err(DirError::Folder)?,
+                path: exports_path.join(name),
+                name,
+            })
         }
-        Ok(Self {
-            exports: open_directory(&game, EXPORTS).map_err(DirError::Folder)?,
-            path: game_path.join(EXPORTS).join(name),
-            name,
-        })
+        #[cfg(not(target_abi = "uwp"))]
+        {
+            let game_path = game_dir.canonicalize().map_err(DirError::Folder)?;
+            let game =
+                Dir::open_ambient_dir(&game_path, ambient_authority()).map_err(DirError::Folder)?;
+            match game.create_dir(EXPORTS) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(DirError::Folder(err)),
+            }
+            Ok(Self {
+                exports: open_directory(&game, EXPORTS).map_err(DirError::Folder)?,
+                path: game_path.join(EXPORTS).join(name),
+                name,
+            })
+        }
     }
 
     pub(super) fn check_absent(&self) -> Result<(), DirError> {
+        #[cfg(target_abi = "uwp")]
+        {
+            check_absent_path(&self.path).map_err(take_error)
+        }
+        #[cfg(not(target_abi = "uwp"))]
         check_absent(&self.exports, self.name).map_err(take_error)
     }
 
     pub(super) fn stage(&self) -> io::Result<Staging<'_>> {
+        #[cfg(target_abi = "uwp")]
+        {
+            let exports_path = self.path.parent().unwrap_or(Path::new("."));
+            Staging::create_at(&self.exports, exports_path)
+        }
+        #[cfg(not(target_abi = "uwp"))]
         Staging::create(&self.exports)
     }
 
     pub(super) fn create(&self, charge: Option<Reservation<'_>>) -> Result<ExportFolder, DirError> {
-        self.exports.create_dir(self.name).map_err(take_error)?;
-        // The take remains even if opening it or publishing output fails.
-        if let Some(charge) = charge {
-            charge.commit();
+        #[cfg(target_abi = "uwp")]
+        {
+            std::fs::create_dir(&self.path).map_err(take_error)?;
+            if let Some(charge) = charge {
+                charge.commit();
+            }
+            let meta = std::fs::symlink_metadata(&self.path).map_err(DirError::Folder)?;
+            if !meta.is_dir() || crate::file_id::reparse_point(&meta) {
+                return Err(DirError::Folder(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "export directory is not a plain directory",
+                )));
+            }
+            Ok(ExportFolder {
+                dir: Dir::open_ambient_dir(&self.path, ambient_authority())
+                    .map_err(DirError::Folder)?,
+                path: self.path.clone(),
+            })
         }
-        Ok(ExportFolder {
-            dir: open_directory(&self.exports, self.name).map_err(DirError::Folder)?,
-            path: self.path.clone(),
-        })
+        #[cfg(not(target_abi = "uwp"))]
+        {
+            self.exports.create_dir(self.name).map_err(take_error)?;
+            // The take remains even if opening it or publishing output fails.
+            if let Some(charge) = charge {
+                charge.commit();
+            }
+            Ok(ExportFolder {
+                dir: open_directory(&self.exports, self.name).map_err(DirError::Folder)?,
+                path: self.path.clone(),
+            })
+        }
     }
 }
 
@@ -204,10 +266,26 @@ impl ExportFolder {
     }
 
     pub(super) fn check_absent(&self, name: &str) -> io::Result<()> {
+        #[cfg(target_abi = "uwp")]
+        {
+            if !valid_export_name(name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid export file name",
+                ));
+            }
+            check_absent_path(&self.path.join(name))
+        }
+        #[cfg(not(target_abi = "uwp"))]
         check_absent(&self.dir, name)
     }
 
     pub(super) fn stage(&self) -> io::Result<Staging<'_>> {
+        #[cfg(target_abi = "uwp")]
+        {
+            Staging::create_at(&self.dir, &self.path)
+        }
+        #[cfg(not(target_abi = "uwp"))]
         Staging::create(&self.dir)
     }
 
@@ -231,6 +309,16 @@ impl ExportFolder {
     }
 }
 
+#[cfg(target_abi = "uwp")]
+fn check_absent_path(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(target_abi = "uwp"))]
 fn check_absent(dir: &Dir, name: &str) -> io::Result<()> {
     match dir.symlink_metadata(name) {
         Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
@@ -245,6 +333,16 @@ pub(super) struct Staging<'a> {
 }
 
 impl<'a> Staging<'a> {
+    #[cfg(target_abi = "uwp")]
+    fn create_at(export: &'a Dir, parent_path: &Path) -> io::Result<Self> {
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|err| io::Error::other(err.to_string()))?;
+        let name = format!(".export-{:032x}.tmp", u128::from_ne_bytes(nonce));
+        std::fs::create_dir(parent_path.join(&name))?;
+        Self::open(export, &name)
+    }
+
+    #[cfg(not(target_abi = "uwp"))]
     fn create(export: &'a Dir) -> io::Result<Self> {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(|err| io::Error::other(err.to_string()))?;
@@ -457,7 +555,7 @@ fn check_private_writes(uid: u32, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(target_abi = "uwp")))]
 fn open_directory(parent: &Dir, name: &str) -> io::Result<Dir> {
     open_windows_dir(parent, name, 0)
 }

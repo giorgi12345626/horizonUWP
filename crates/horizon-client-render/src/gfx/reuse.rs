@@ -160,47 +160,131 @@ pub(crate) fn side_by_side(device: &wgpu::Device) -> bool {
     !cfg!(target_arch = "wasm32") && device.adapter_info().backend != wgpu::Backend::Gl
 }
 
-/// A pipeline [`together!`] is building.
-pub(crate) enum Job<'scope, T> {
-    Done(T),
-    Running(std::thread::ScopedJoinHandle<'scope, T>),
-}
-impl<'scope, T: Send + 'scope> Job<'scope, T> {
-    /// `make`, on its own thread when `parallel` and the system gives one, else here and now.
-    pub(crate) fn start<'env>(
-        scope: &'scope std::thread::Scope<'scope, 'env>,
-        parallel: bool,
-        make: impl FnOnce() -> T + Copy + Send + 'scope,
-    ) -> Self {
-        if !parallel {
-            return Self::Done(make());
-        }
-        std::thread::Builder::new()
-            .name("horizon-worker-pipeline".into())
-            // Drivers' shader compilers expect a main thread's stack.
-            .stack_size(8 << 20)
-            .spawn_scoped(scope, make)
-            .map_or_else(|_| Self::Done(make()), Self::Running)
-    }
-    pub(crate) fn finish(self) -> T {
-        match self {
-            Self::Done(value) => value,
-            Self::Running(thread) => thread
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-        }
+/// Maximum concurrent threads (caller + helper `horizon-worker-pipeline` threads) used to
+/// compile pipelines across nested [`together!`] / [`each`] batches. Bounding this prevents
+/// spawning 20+ 8 MiB-stack threads that starve `resource-loader` and contend inside the DX12
+/// driver on consoles.
+const MAX_PIPELINE_WORKERS: usize = 4;
+
+/// Active `horizon-worker-pipeline` helper threads across the process.
+static ACTIVE_HELPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct HelperGuard;
+
+impl Drop for HelperGuard {
+    fn drop(&mut self) {
+        ACTIVE_HELPERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
-/// `let` bindings that don't read each other, each built on its own thread when `parallel`:
-/// a driver compiles independent pipelines side by side, and the device takes calls from
-/// any thread.
+fn acquire_helper_slot() -> Option<HelperGuard> {
+    let max_helpers = MAX_PIPELINE_WORKERS.saturating_sub(1);
+    let mut current = ACTIVE_HELPERS.load(std::sync::atomic::Ordering::Relaxed);
+    while current < max_helpers {
+        match ACTIVE_HELPERS.compare_exchange_weak(
+            current,
+            current + 1,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return Some(HelperGuard),
+            Err(actual) => current = actual,
+        }
+    }
+    None
+}
+
+/// Runs `tasks` across up to `min(tasks.len(), MAX_PIPELINE_WORKERS)` threads via a shared work
+/// queue. Nested calls take only remaining helper slots (or run inline on the caller thread),
+/// guaranteeing bounded concurrency and zero deadlocks.
+pub(crate) fn run_pool<'scope>(parallel: bool, tasks: Vec<Box<dyn FnOnce() + Send + 'scope>>) {
+    let count = tasks.len();
+    if !parallel || count <= 1 {
+        for task in tasks {
+            task();
+        }
+        return;
+    }
+    let queue = Mutex::new(std::collections::VecDeque::from(tasks));
+    let want_helpers = (count - 1).min(MAX_PIPELINE_WORKERS.saturating_sub(1));
+    let mut slots = Vec::with_capacity(want_helpers);
+    for _ in 0..want_helpers {
+        let Some(guard) = acquire_helper_slot() else {
+            break;
+        };
+        slots.push(guard);
+    }
+    let drain = |queue: &Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send + 'scope>>>| {
+        loop {
+            let next = queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front();
+            match next {
+                Some(task) => task(),
+                None => break,
+            }
+        }
+    };
+    if slots.is_empty() {
+        drain(&queue);
+        return;
+    }
+    std::thread::scope(|scope| {
+        let queue_ref = &queue;
+        let mut handles = Vec::with_capacity(slots.len());
+        for guard in slots {
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("horizon-worker-pipeline".into())
+                // Drivers' shader compilers expect a main thread's stack.
+                .stack_size(8 << 20)
+                .spawn_scoped(scope, move || {
+                    let _guard = guard;
+                    drain(queue_ref);
+                })
+            {
+                handles.push(handle);
+            }
+        }
+        drain(queue_ref);
+        for handle in handles {
+            if let Err(panic) = handle.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    });
+}
+
+/// `let` bindings that don't read each other, built across the bounded pipeline worker pool when
+/// `parallel`: a driver compiles independent pipelines side by side, and the device takes calls
+/// from any thread.
 macro_rules! together {
     ($parallel:expr; $(let $name:ident = $make:expr;)+) => {
-        let ($($name,)+) = std::thread::scope(|scope| {
-            $(let $name = $crate::gfx::reuse::Job::start(scope, $parallel, || $make);)+
-            ($($name.finish(),)+)
-        });
+        let ($($name,)+) = {
+            #[allow(non_camel_case_types)]
+            struct __TogetherSlots<$($name),+> {
+                $($name: std::sync::Mutex<Option<$name>>,)+
+            }
+            let __slots = __TogetherSlots {
+                $($name: std::sync::Mutex::new(None),)+
+            };
+            {
+                let __tasks: Vec<Box<dyn FnOnce() + Send + '_>> = vec![
+                    $(Box::new(|| {
+                        *__slots.$name
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some($make);
+                    }) as Box<dyn FnOnce() + Send + '_>,)+
+                ];
+                $crate::gfx::reuse::run_pool($parallel, __tasks);
+            }
+            (
+                $(__slots.$name
+                    .into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .expect("pipeline task completed"),)+
+            )
+        };
     };
 }
 pub(crate) use together;
@@ -211,11 +295,24 @@ pub(super) fn each<I: Copy + Send, T: Send, const N: usize>(
     items: [I; N],
     make: impl Fn(I) -> T + Sync,
 ) -> [T; N] {
-    let make = &make;
-    std::thread::scope(|scope| {
-        items
-            .map(|item| Job::start(scope, parallel, move || make(item)))
-            .map(Job::finish)
+    let slots: [Mutex<Option<T>>; N] = std::array::from_fn(|_| Mutex::new(None));
+    {
+        let make = &make;
+        let tasks: Vec<Box<dyn FnOnce() + Send + '_>> = items
+            .into_iter()
+            .zip(slots.iter())
+            .map(|(item, slot)| {
+                Box::new(move || {
+                    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(make(item));
+                }) as Box<dyn FnOnce() + Send + '_>
+            })
+            .collect();
+        run_pool(parallel, tasks);
+    }
+    slots.map(|slot| {
+        slot.into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .expect("pipeline task completed")
     })
 }
 

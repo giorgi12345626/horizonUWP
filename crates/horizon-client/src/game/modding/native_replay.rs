@@ -112,10 +112,21 @@ pub(super) fn recording_path(dir: &Path, id: &str) -> Result<PathBuf, ReplayErro
     if !metadata.is_file() || reparse_point(&metadata) {
         return Err(ReplayError::NotFound);
     }
-    let real_dir = dir.canonicalize().map_err(|_| ReplayError::NotFound)?;
-    let real_file = file.canonicalize().map_err(|_| ReplayError::NotFound)?;
-    if real_file.parent() != Some(real_dir.as_path()) {
-        return Err(ReplayError::NotFound);
+    #[cfg(target_abi = "uwp")]
+    {
+        let abs_dir = std::path::absolute(dir).map_err(|_| ReplayError::NotFound)?;
+        let abs_file = std::path::absolute(&file).map_err(|_| ReplayError::NotFound)?;
+        if abs_file.parent() != Some(abs_dir.as_path()) {
+            return Err(ReplayError::NotFound);
+        }
+    }
+    #[cfg(not(target_abi = "uwp"))]
+    {
+        let real_dir = dir.canonicalize().map_err(|_| ReplayError::NotFound)?;
+        let real_file = file.canonicalize().map_err(|_| ReplayError::NotFound)?;
+        if real_file.parent() != Some(real_dir.as_path()) {
+            return Err(ReplayError::NotFound);
+        }
     }
     Ok(file)
 }
@@ -234,6 +245,16 @@ impl Game<'_> {
         else {
             return String::new();
         };
+        #[cfg(target_abi = "uwp")]
+        let same = recording_path(&self.recordings_dir(), id)
+            .ok()
+            .and_then(|by_id| {
+                let a = File::open(&by_id).ok()?;
+                let b = File::open(path).ok()?;
+                Some(FileIdentity::of(&a).ok()? == FileIdentity::of(&b).ok()?)
+            })
+            .unwrap_or(false);
+        #[cfg(not(target_abi = "uwp"))]
         let same = recording_path(&self.recordings_dir(), id)
             .ok()
             .and_then(|by_id| by_id.canonicalize().ok())

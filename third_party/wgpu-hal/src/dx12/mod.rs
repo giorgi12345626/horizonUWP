@@ -472,12 +472,14 @@ pub struct Device {
     mem_allocator: Allocator,
     compiler_container: Arc<shader_compilation::CompilerContainer>,
     shader_cache: Mutex<ShaderCache>,
+    pso_adapter_hash: u128,
     counters: Arc<wgt::HalCounters>,
     limits: wgt::Limits,
 }
 
 impl Drop for Device {
     fn drop(&mut self) {
+        disk_cache::flush_quiet();
         self.rtv_pool.lock().free_handle(self.null_rtv_handle);
         if self
             .shared
@@ -647,6 +649,7 @@ impl PassState {
             resolves: ArrayVec::new(),
             layout: PipelineLayoutShared {
                 signature: None,
+                root_signature_hash: 0,
                 total_root_elements: 0,
                 special_constants: None,
                 immediates_info: None,
@@ -990,6 +993,8 @@ struct DynamicStorageBufferOffsets {
 #[derive(Debug, Clone)]
 struct PipelineLayoutShared {
     signature: Option<Direct3D12::ID3D12RootSignature>,
+    /// Stable 128-bit hash of the serialized D3D12 root signature blob, for PSO disk cache keys.
+    root_signature_hash: u128,
     total_root_elements: RootIndex,
     special_constants: Option<PipelineLayoutSpecialConstants>,
     immediates_info: Option<ImmediatesInfo>,
@@ -1024,6 +1029,9 @@ pub struct ShaderModule {
     source: ShaderModuleSource,
     raw_name: Option<alloc::ffi::CString>,
     runtime_checks: wgt::ShaderRuntimeChecks,
+    /// Stable 128-bit hash of the validated IR / passthrough source, computed once at module
+    /// creation so `load_shader` can hit the pre-naga DXBC cache without running HLSL codegen.
+    ir_hash: u128,
 }
 
 impl crate::DynShaderModule for ShaderModule {}
@@ -1061,6 +1069,14 @@ impl From<&[u8]> for CompiledShader {
 }
 
 impl CompiledShader {
+    pub(super) fn from_arc(bytecode: Arc<[u8]>) -> Self {
+        Self(bytecode)
+    }
+
+    pub(super) fn as_arc(&self) -> Arc<[u8]> {
+        Arc::clone(&self.0)
+    }
+
     /// The bytecode, as [`disk_cache`] keeps it.
     fn bytes(&self) -> &[u8] {
         let code = self.create_native_shader();

@@ -515,10 +515,23 @@ fn detach_aliased_recreate_directory(region_folder: &Path) -> bool {
             return false;
         }
         Ok(meta) if meta.file_type().is_symlink() => true,
-        Ok(meta) if meta.is_dir() => matches!(
-            (fs::canonicalize(&staging), fs::canonicalize(region_folder)),
-            (Ok(staging), Ok(live)) if staging == live
-        ),
+        Ok(meta) if meta.is_dir() => {
+            #[cfg(target_abi = "uwp")]
+            {
+                use std::os::windows::fs::MetadataExt;
+                // `fs::canonicalize` fails with `os error 5` in UWP AppContainer.
+                // Check reparse points (junctions/directory symlinks) and direct equality instead.
+                meta.file_attributes() & 0x400 != 0 || staging == region_folder
+            }
+            #[cfg(not(target_abi = "uwp"))]
+            {
+                let _ = meta;
+                matches!(
+                    (fs::canonicalize(&staging), fs::canonicalize(region_folder)),
+                    (Ok(staging), Ok(live)) if staging == live
+                )
+            }
+        }
         Ok(_) => false,
     };
     if !aliased {

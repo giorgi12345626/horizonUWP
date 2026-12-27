@@ -5905,6 +5905,10 @@ impl Renderer {
         let section_uploads = upload::Uploads::with_chunk(&device, SECTION_UPLOAD_CHUNK);
         drop(pipelines_step);
         reuse.finish(generation);
+        #[cfg(windows)]
+        if adapter_info.backend == wgpu::Backend::Dx12 {
+            wgpu::hal::dx12::disk_cache::flush_and_log();
+        }
         if previous.is_some() {
             log::info!(
                 "Horizon renderer: rebuilt on the same device ({} shader modules, layouts and pipelines kept)",

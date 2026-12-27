@@ -42,7 +42,9 @@ pub(crate) fn instance_descriptor(
     // after that (third_party/wgpu-hal/src/dx12/disk_cache.rs).
     #[cfg(windows)]
     if dx12 {
-        wgpu::hal::dx12::disk_cache::set_file(dx12_shader_cache(&crate::logging::game_home()));
+        let home = crate::logging::game_home();
+        wgpu::hal::dx12::disk_cache::set_file(dx12_shader_cache(&home));
+        wgpu::hal::dx12::disk_cache::set_pso_file(dx12_pso_cache(&home));
     }
     if !cfg!(debug_assertions) && !dx12 {
         descriptor
@@ -76,6 +78,10 @@ fn vulkan_swapchain_kind(backends: wgpu::Backends, dxgi_opt_in: bool) -> wgpu::V
 /// Where DX12 keeps the shaders it compiled, inside a game folder.
 pub fn dx12_shader_cache(home: &std::path::Path) -> std::path::PathBuf {
     home.join("cache").join("dx12-shaders.bin")
+}
+/// Where DX12 keeps cached native pipeline state blobs (`GetCachedBlob`), inside a game folder.
+pub fn dx12_pso_cache(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("cache").join("dx12-pso.bin")
 }
 
 /// The window's display connection, so the OpenGL backend creates its EGL

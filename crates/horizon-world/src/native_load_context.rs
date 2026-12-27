@@ -599,7 +599,83 @@ fn snapshot_files_with_hook(
     }))
 }
 
-#[cfg(windows)]
+#[cfg(target_abi = "uwp")]
+fn snapshot_files(
+    root: &Path,
+    mod_id: &str,
+) -> Result<impl Iterator<Item = (OsString, std::io::Result<fs::File>)>, SnapshotError> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let valid_segment = |segment: &OsStr| -> bool {
+        let mut comps = Path::new(segment).components();
+        let single =
+            matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none();
+        let lossy = segment.to_string_lossy();
+        single && !lossy.is_empty() && !lossy.contains(['/', '\\', ':', '\0'])
+    };
+    if !valid_segment(OsStr::new(mod_id)) {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).into());
+    }
+    let root_meta = settings_directory(fs::symlink_metadata(root))?;
+    if !root_meta.is_dir()
+        || root_meta.file_type().is_symlink()
+        || root_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "settings root is not a plain directory",
+        )
+        .into());
+    }
+    let dir_path = root.join(mod_id);
+    let dir_meta = settings_directory(fs::symlink_metadata(&dir_path))?;
+    if !dir_meta.is_dir()
+        || dir_meta.file_type().is_symlink()
+        || dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "mod settings directory is not a plain directory",
+        )
+        .into());
+    }
+    let entries = fs::read_dir(&dir_path).map_err(SnapshotError::Directory)?;
+    let names = sorted_names(entries.map(|entry| Ok(entry?.file_name())))?;
+    Ok(names.into_iter().map(move |key| {
+        let file = (|| {
+            if !valid_segment(&key) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "unsafe settings entry name",
+                ));
+            }
+            let entry_path = dir_path.join(&key);
+            let metadata = fs::symlink_metadata(&entry_path)?;
+            if !metadata.is_file()
+                || metadata.file_type().is_symlink()
+                || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "entry is not a regular file or is a reparse point",
+                ));
+            }
+            let file = fs::File::open(&entry_path)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "entry is not a regular file or is a reparse point",
+                ));
+            }
+            Ok(file)
+        })();
+        (key, file)
+    }))
+}
+
+#[cfg(all(windows, not(target_abi = "uwp")))]
 fn snapshot_files(
     root: &Path,
     mod_id: &str,

@@ -835,11 +835,11 @@ fn replace_entry(
         ));
     }
     let file_name = Path::new(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
-    let parent = path
+    let parent_path = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let parent = Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
+    let parent = Dir::open_ambient_dir(parent_path, cap_std::ambient_authority())?;
     revision.check(&parent, file_name)?;
 
     let part = sibling(Path::new(".horizon-replay"), "part");
@@ -908,10 +908,28 @@ fn replace_entry(
         // Check again after the copy: don't publish over a replacement that
         // arrived while the sibling was being written.
         revision.check(&parent, file_name)?;
+        #[cfg(target_abi = "uwp")]
+        {
+            // Avoid `cap_std::Dir::rename` (`GetFinalPathNameByHandleW` -> `os error 5` in AppContainer).
+            let src = parent_path.join(&part);
+            let dst = parent_path.join(file_name);
+            if let Err(err) = std::fs::rename(&src, &dst) {
+                if err.kind() == io::ErrorKind::PermissionDenied {
+                    let _ = std::fs::remove_file(&dst);
+                    std::fs::rename(&src, &dst)?;
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+        #[cfg(not(target_abi = "uwp"))]
         parent.rename(&part, &parent, file_name)?;
         Ok((saved, saved_revision))
     })();
     if result.is_err() {
+        #[cfg(target_abi = "uwp")]
+        let _ = std::fs::remove_file(parent_path.join(&part));
+        #[cfg(not(target_abi = "uwp"))]
         let _ = parent.remove_file(&part);
     }
     result

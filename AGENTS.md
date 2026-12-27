@@ -85,11 +85,26 @@ python3 tools/lang_coverage.py --summary --show-keys
 
 ## Xbox UWP (`xbox-uwp`) — жёсткие правила для агента
 
-- **Таргет и сборка:** `x86_64-uwp-windows-msvc`, профиль `xbox-release` (`-C target-cpu=znver2`). Не запускать долгую сборку `xbox-release` без явного запроса — сначала всегда `cargo +nightly check --target x86_64-uwp-windows-msvc`.
+- **Таргет и сборка:** `x86_64-uwp-windows-msvc`, профиль `xbox-release` (`-C target-cpu=znver2`). Локальную сборку `xbox-release` **не запускать** — для проверки кода использовать только `cargo +nightly check -Z build-std=std,panic_abort --target x86_64-uwp-windows-msvc -p horizon-game --no-default-features --features "audio,controllers,system-allocator"`.
 - **Проверки бинарника:** после любой сборки проверять `dumpbin /HEADERS` (`App Container`) и `dumpbin /DEPENDENTS` — **ноль** запрещённых desktop DLL (`user32`, `gdi32`, `shell32`, `winhttp`, `crypt32`, `secur32`).
 - **Сеть:** все HTTP/HTTPS-запросы строго через `ureq 2.12.1` (`rustls` + `ring` + `webpki-roots`) и `InterleavedResolver` из `uwp_auth.rs`.
 - **WASM и ОЗУ:** лимит консоли 5120 MiB; `wasmtime` на UWP строго в режиме интерпретатора `pulley64`, `signals_based_traps(false)`, `memory_guard_size(0)` (без JIT и `PAGE_EXECUTE_READ`).
 - **Файловая система UWP:** не использовать `fs::canonicalize`, `fs::hard_link`, OS file locks и пофайловый `sync_all()` в массовых циклах.
 - **Неприкосновенные модули:** не ломать `[patch.crates-io]` (`third_party/` `winit`/`cpal`), прямой опрос `Windows.Gaming.Input`, защиту правого стика от USB-мыши, `uwp_auth.rs`, `uwp_resources.rs` (`facts::assemble`), `mod_registry.rs` и `pack_browser.rs`.
-- **Git и секреты:** никогда не коммитить `.appx`, `.pfx`, `msa_client_id.txt`, `horizon-facts-*.zip`, `horizon-wasm-std.wasm`.
+- **Git и секреты:** никогда не коммитить `.appx`, `.pfx`, `.cer`, `msa_client_id.txt`, `horizon-facts-*.zip`, `horizon-wasm-std.wasm`.
 - **Упаковка:** не запускать `build_appx.ps1` и не деплоить на Xbox без явной команды; дефолты в скрипте оставлять нейтральными.
+
+### Автоматизация облачной сборки через GitHub CLI (`gh`)
+
+1. **Только `cargo check` локально:** локальную сборку `xbox-release` не запускать — для проверки кода использовать только:
+   `cargo +nightly check -Z build-std=std,panic_abort --target x86_64-uwp-windows-msvc -p horizon-game --no-default-features --features "audio,controllers,system-allocator"`.
+2. **Если пользователь просит запушить и собрать билд в облаке:**
+   - Сначала убедиться, что локальный `cargo +nightly check` проходит с 0 ошибок и `git status` не содержит секретов, `.pfx`, `.cer`, `msa_client_id.txt`, `.appx`, `horizon-facts-*.zip` или `horizon-wasm-std.wasm`.
+   - Сделать `git commit` и `git push origin xbox-uwp` (строго в ветку `xbox-uwp`; `git push --force`, изменения в `main` и публикация GitHub Releases через `gh release` **ЗАПРЕЩЕНЫ**).
+   - Запустить сборку: `gh workflow run xbox-uwp-build.yml --ref xbox-uwp -f profile=xbox-release`.
+   - Дождаться появления run ID через `gh run list --workflow=xbox-uwp-build.yml --limit 1`, вывести пользователю ID и ссылку на запуск и **НЕ** висеть в бесконечном ожидании `gh run watch` (сборка длится ~30–45 минут).
+3. **Если пользователь просит проверить результат сборки или забрать артефакт:**
+   - Проверить последний запуск через `gh run list --workflow=xbox-uwp-build.yml --limit 1` и `gh run view RUN_ID`.
+   - Если запуск упал (`failure`) — выгрузить лог ошибки командой `gh run view RUN_ID --log-failed`, проанализировать причину и предложить/внести фикс.
+   - Если запуск успешен (`success`) — скачать артефакт во временную папку через `gh run download RUN_ID`, скопировать `horizon-client.exe` в `target\x86_64-uwp-windows-msvc\xbox-release\horizon-client.exe`, прочитать и вывести в отчёт итог из `dumpbin-report.txt` и `SHA256SUMS.txt`, а временную папку удалить.
+   - Упаковку `.appx` и подпись через `.pfx` агент не выполняет (если пользователь прямо не попросил обратное) — выводит готовую команду `build_appx.ps1 -SkipBuild` для пользователя.

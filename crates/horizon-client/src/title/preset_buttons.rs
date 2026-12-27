@@ -37,6 +37,11 @@ impl Title {
                     // Lift on short screens so Options/Quit stay clear of the copyright line.
                     y = y.min(h - 128.0 - extra * 24.0);
                 }
+                #[cfg(target_abi = "uwp")]
+                {
+                    // Reserve room for the Account button row below Options/Quit on short screens.
+                    y = y.min(h - 154.0 - extra * 24.0).max(84.0);
+                }
                 let shift = extra * 24.0;
                 let mut buttons = vec![
                     b(
@@ -154,6 +159,14 @@ impl Title {
                     .key("menu.quit")
                     .does(crate::widgets::Action::Exit),
                 );
+                #[cfg(target_abi = "uwp")]
+                {
+                    let label = account::main_button_label();
+                    buttons.push(
+                        b(cx - 100.0, y + 120.0 + shift, 200.0, &label, true, 9)
+                            .identified("account"),
+                    );
+                }
                 buttons
             }
             Mode::Select { worlds, selected } => {
@@ -780,6 +793,7 @@ impl Title {
                     btn
                 })
                 .collect(),
+            Mode::Account(state) => account::buttons(w, h, state),
         }
     }
 }

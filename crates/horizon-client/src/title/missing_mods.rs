@@ -361,6 +361,7 @@ impl Title {
     pub fn poll_backup(&mut self) {
         self.poll_realms();
         self.poll_onboarding(std::time::Instant::now());
+        self.poll_account_worker();
         self.poll_account();
         self.poll_optimize();
         if !self.backup_shown.get() {

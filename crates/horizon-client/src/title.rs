@@ -20,6 +20,7 @@ use std::{
     sync::{Arc, mpsc},
 };
 
+mod account;
 mod buffet;
 mod confirm_experiments;
 mod create_world;
@@ -494,6 +495,8 @@ pub enum Mode {
     GraphicsApi(graphics_api::Prompt),
     /// `BanNoticeScreens`: a ConfirmLinkScreen `Gui.addInitialScreens` queued.
     BanNotice(crate::ban_notice::Notice),
+    /// Xbox UWP Account & Sign-In screen (Microsoft Device Code Flow + Offline nickname).
+    Account(account::State),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -679,6 +682,10 @@ pub struct Title {
     /// title initialization; cleared on every re-init (mode change, reopen, or
     /// resize).
     removed_children: std::collections::HashSet<String>,
+    /// Active background Microsoft Device Code / token refresh worker.
+    account_worker: Option<crate::uwp_auth::SignInWorker>,
+    /// Last observed `uwp_auth::session_generation()`.
+    account_session_gen: u64,
 }
 /// First button id reserved for buttons registered through `horizon_hooks::title`.
 const ADDED_BUTTON_BASE: u8 = 128;
@@ -1001,6 +1008,7 @@ impl Mode {
             Self::Onboarding(_) => "onboarding",
             Self::GraphicsApi(_) => "graphics_api",
             Self::BanNotice(_) => "ban_notice",
+            Self::Account(_) => "account",
         }
     }
 }
@@ -1368,6 +1376,8 @@ impl Title {
             #[cfg(test)]
             added_buttons_override: None,
             removed_children: std::collections::HashSet::new(),
+            account_worker: None,
+            account_session_gen: crate::uwp_auth::session_generation(),
         }
     }
     /// Gate idle 3D title banner tilt/oxidation on the off-by-default `titleBannerMode` Extra.
@@ -3029,6 +3039,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 }
             }
             Mode::Multiplayer(_) => return None,
+            Mode::Account(_) => ScreenInfo::new("account", "Account"),
         };
         Some(info)
     }
@@ -3438,6 +3449,14 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             (Mode::Main, Some(3)) => Action::Options,
             (Mode::Main, Some(7)) => Action::Accessibility,
             (Mode::Main, Some(6)) => Action::Language,
+            (Mode::Main, Some(9)) => {
+                self.open_account_screen();
+                Action::None
+            }
+            (Mode::Account(_), hit) => {
+                self.click_account(hit, x, y, (w, h));
+                Action::None
+            }
             (Mode::Main, Some(id)) if id >= ADDED_BUTTON_BASE => {
                 let state = horizon_hooks::title::Title::new(self.mods);
                 self.registered_title_buttons()
@@ -3916,6 +3935,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             Mode::CreateBuffet { buffet, .. } if buffet.query_focused => {
                 Some(buffet::search_box(w))
             }
+            Mode::Account(state) => account::focused_rect(state, (w, h)),
             _ => None,
         }
     }
@@ -4123,6 +4143,21 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             // A press on Create is a button click: the local world, or the upload.
             let sound = upload || matches!(action, Action::Create { .. });
             return (action, sound);
+        }
+        if let Mode::Account(state) = &self.mode {
+            if state.offline_focused {
+                self.click_account(Some(account::BTN_USE_OFFLINE), 0.0, 0.0, size);
+                return (Action::None, true);
+            }
+            if state.client_id_focused {
+                self.click_account(
+                    Some(account::BTN_SAVE_CLIENT_ID_AND_SIGN_IN),
+                    0.0,
+                    0.0,
+                    size,
+                );
+                return (Action::None, true);
+            }
         }
         match &self.mode {
             Mode::Multiplayer(screen) => match screen.confirm() {
@@ -4379,6 +4414,54 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                     *focused = true;
                 }
             }
+            Mode::Account(state) => {
+                let has_field =
+                    matches!(state.page, account::Page::Overview | account::Page::ClientId);
+                let field_focused = state.offline_focused || state.client_id_focused;
+                if field_focused {
+                    account::blur_fields(state);
+                    self.focused_button = if reverse {
+                        enabled.last().copied()
+                    } else {
+                        enabled.first().copied()
+                    };
+                } else if let Some(cur) = self.focused_button {
+                    if let Some(pos) = enabled.iter().position(|&id| id == cur) {
+                        if !reverse && pos + 1 < enabled.len() {
+                            self.focused_button = Some(enabled[pos + 1]);
+                        } else if reverse && pos > 0 {
+                            self.focused_button = Some(enabled[pos - 1]);
+                        } else if has_field {
+                            self.focused_button = None;
+                            match state.page {
+                                account::Page::Overview => state.offline_focused = true,
+                                account::Page::ClientId => state.client_id_focused = true,
+                                account::Page::DeviceCode => {}
+                            }
+                        } else {
+                            self.focused_button = if reverse {
+                                enabled.last().copied()
+                            } else {
+                                enabled.first().copied()
+                            };
+                        }
+                    } else {
+                        self.focused_button = enabled.first().copied();
+                    }
+                } else if has_field && !reverse {
+                    match state.page {
+                        account::Page::Overview => state.offline_focused = true,
+                        account::Page::ClientId => state.client_id_focused = true,
+                        account::Page::DeviceCode => {}
+                    }
+                } else {
+                    self.focused_button = if reverse {
+                        enabled.last().copied()
+                    } else {
+                        enabled.first().copied()
+                    };
+                }
+            }
             _ => {
                 if enabled.is_empty() {
                     return;
@@ -4587,6 +4670,9 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         if let Mode::Multiplayer(screen) = &self.mode {
             std::mem::discriminant(screen).hash(&mut hasher);
         }
+        if let Mode::Account(state) = &self.mode {
+            state.screen_hash().hash(&mut hasher);
+        }
         self.rules.borrow().is_some().hash(&mut hasher);
         hasher.finish()
     }
@@ -4597,6 +4683,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             Mode::Select { .. } => self.search_focused = false,
             Mode::Edit { focused, .. } => *focused = false,
             Mode::Create { focus, .. } => *focus = 2,
+            Mode::Account(state) => account::blur_fields(state),
             _ => {}
         }
     }
@@ -4802,6 +4889,17 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             self.saves.clone(),
         ))));
     }
+    /// Reset cached account-status flags after signing in, switching mode, or signing out.
+    pub(super) fn reset_account_status(&mut self) {
+        use std::sync::atomic::Ordering;
+        *ACCOUNT_STATUS.write().unwrap_or_else(|e| e.into_inner()) = None;
+        ACCOUNT_FETCH_STARTED.store(false, Ordering::Relaxed);
+        ACCOUNT_NOTICES_QUEUED.store(false, Ordering::Relaxed);
+        self.allows_multiplayer = true;
+        self.multiplayer_disabled = "title.multiplayer.disabled";
+        self.ban_queue.clear();
+    }
+
     /// The account fetches vanilla starts in `Minecraft`'s constructor
     /// (`userPropertiesFuture`, `profileFuture`), run once per launch on a thread, only
     /// for a real online session (offline and demo have none). Their result decides
@@ -4930,6 +5028,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             Mode::GraphicsApi(_) => self.escape_graphics_api(),
             // ConfirmScreen.keyPressed: Escape answers no, which runs `next`.
             Mode::BanNotice(_) => self.next_ban_notice(),
+            Mode::Account(_) => self.escape_account(),
             _ => self.set_mode(Mode::Main),
         }
     }
@@ -5075,6 +5174,7 @@ fn caret_field<'a>(
         Mode::CreateBuffet { buffet, .. } if buffet.query_focused => {
             Some((buffet::SEARCH, &mut buffet.query, 50))
         }
+        Mode::Account(state) => account::caret_field(state),
         _ => None,
     }
 }

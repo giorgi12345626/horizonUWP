@@ -54,3 +54,5 @@ target/
 *.msix
 *.pfx
 *.cer
+msa_client_id.txt
+account_cache.json

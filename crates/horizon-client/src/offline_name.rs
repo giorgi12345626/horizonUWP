@@ -47,6 +47,21 @@ pub fn load_or_create(dir: &Path) -> String {
     name
 }
 
+/// Save a validated offline nickname into `dir/horizon-player.txt`.
+pub fn save(dir: &Path, name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if !is_valid(trimmed) {
+        return Err(
+            "Invalid nickname: use 1-16 ASCII characters (letters, digits, underscore).".into(),
+        );
+    }
+    let _ = fs::create_dir_all(dir);
+    let path = dir.join(FILE);
+    fs::write(&path, format!("{KEY}{trimmed}\n"))
+        .map_err(|e| format!("Could not save {}: {e}", path.display()))?;
+    Ok(trimmed.to_owned())
+}
+
 fn parse(text: &str) -> Option<String> {
     text.lines()
         .find_map(|line| line.trim_end_matches('\r').strip_prefix(KEY))

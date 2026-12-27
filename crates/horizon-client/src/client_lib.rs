@@ -212,6 +212,7 @@ pub mod ticket_levels;
 pub mod title;
 pub mod toasts;
 pub mod ui_theme;
+pub mod uwp_auth;
 pub mod vanillagen;
 pub mod viewed_levels_net;
 pub mod voxel_occlusion;

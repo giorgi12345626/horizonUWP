@@ -108,6 +108,11 @@ impl Options {
     /// The name to join servers with: the one given, else the offline name kept
     /// next to options.txt (created on first use).
     pub(super) fn player_name(&self) -> String {
+        #[cfg(target_abi = "uwp")]
+        if let Some(session) = horizon_client::auth::current() {
+            horizon_client::telemetry::note_player(&session.name);
+            return session.name.clone();
+        }
         let name = self.player_name.clone().unwrap_or_else(|| {
             std::env::current_dir().map_or_else(
                 |_| horizon_client::offline_name::generate(0),
@@ -168,6 +173,10 @@ impl Options {
             std::fs::create_dir_all(&dir)
                 .and_then(|()| std::env::set_current_dir(&dir))
                 .map_err(|e| format!("game folder {}: {e}", dir.display()))?;
+        }
+        #[cfg(target_abi = "uwp")]
+        if !o.developer_single_player && horizon_client::auth::current().is_none() {
+            horizon_client::uwp_auth::startup_restore(&horizon_client::logging::player_dir());
         }
         // Vanilla's quick play (Main, QuickPlay.joinSingleplayerWorld): only a
         // world that exists opens; else the title screen. --world also creates one.

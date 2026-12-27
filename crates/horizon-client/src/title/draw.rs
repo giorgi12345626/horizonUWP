@@ -458,6 +458,8 @@ impl Title {
                 } else {
                     self.credits_button.set([0.0; 4]);
                 }
+                #[cfg(target_abi = "uwp")]
+                account::draw_main_badge(atlas, batch, w);
             }
             Mode::Select { worlds, selected } => {
                 crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
@@ -1018,6 +1020,15 @@ impl Title {
                 w,
                 h,
                 self.focused_button.is_none(),
+                phases,
+            ),
+            Mode::Account(state) => account::draw(
+                atlas,
+                batch,
+                &mut self.caret.borrow_mut(),
+                self.started,
+                cursor,
+                state,
                 phases,
             ),
         }

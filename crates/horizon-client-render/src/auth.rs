@@ -5,7 +5,7 @@
 //! process's memory: it is never logged, printed or written anywhere.
 use std::{
     path::Path,
-    sync::{Arc, Mutex, OnceLock, TryLockError},
+    sync::{Arc, Mutex, RwLock, TryLockError},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -42,10 +42,15 @@ pub fn parse_uuid(text: &str) -> Option<u128> {
 impl AuthSession {
     /// For tests and harnesses.
     pub fn new(name: &str, uuid: u128, access_token: &str) -> Self {
+        Self::with_xuid(name, uuid, access_token, None)
+    }
+
+    /// Construct a signed-in Microsoft account session with an optional XUID.
+    pub fn with_xuid(name: &str, uuid: u128, access_token: &str, xuid: Option<String>) -> Self {
         Self {
             name: name.to_owned(),
             uuid,
-            xuid: None,
+            xuid,
             access_token: access_token.to_owned(),
         }
     }
@@ -123,14 +128,21 @@ impl AuthSession {
     }
 }
 
-static CURRENT: OnceLock<Arc<AuthSession>> = OnceLock::new();
+static CURRENT: RwLock<Option<Arc<AuthSession>>> = RwLock::new(None);
 
-/// The account this game was started with (set once at start).
+/// The active signed-in Microsoft account (can be updated or cleared at runtime).
 pub fn set_current(session: AuthSession) {
-    let _ = CURRENT.set(Arc::new(session));
+    *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(session));
+}
+/// Clear the active Microsoft account session (switching to offline mode).
+pub fn clear_current() {
+    *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 pub fn current() -> Option<Arc<AuthSession>> {
-    CURRENT.get().cloned()
+    CURRENT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// The longest wait a `Retry-After` header may ask for: enough for the

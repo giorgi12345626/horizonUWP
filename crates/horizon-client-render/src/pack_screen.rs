@@ -795,6 +795,11 @@ impl PackScreen {
             if x >= bx as f64 && y >= by as f64 && x < (bx + 150) as f64 && y < (by + 20) as f64 {
                 self.set_focus(Focus::Button(i));
                 return if i == 0 {
+                    #[cfg(target_abi = "uwp")]
+                    if self.browsing_allowed {
+                        self.open_browser(m);
+                        return Action::None;
+                    }
                     Action::OpenFolder
                 } else {
                     Action::Done
@@ -1054,6 +1059,30 @@ impl PackScreen {
         }
         self.icons.shrink_to_fit();
     }
+    /// Opens the Modrinth resource pack browser modal.
+    pub fn open_browser(&mut self, m: &Measure) {
+        if !self.browsing_allowed {
+            return;
+        }
+        let mut browser = crate::pack_browser::Browser::new();
+        // Opens on the text already in the search box, so a player who
+        // searched their own packs first keeps the term; it is then the
+        // browser's box that carries it.
+        browser.query = self.search.value.clone();
+        browser.search();
+        self.browser_search.set_value(m, &self.search.value);
+        self.browser_focus = true;
+        self.browser = Some(browser);
+        // Horizon's own screen, so it may ask for the menu panorama.
+        self.backdrop = Backdrop::Panorama;
+    }
+    /// Closes the Modrinth resource pack browser modal back to the pack lists.
+    pub fn close_browser(&mut self) {
+        self.browser = None;
+        self.browser_focus = false;
+        self.backdrop = Backdrop::None;
+        self.release_browser_icons();
+    }
     /// Runs the browser's search on what is typed in its box. The screen
     /// calls this for the Search button and for Enter.
     pub fn browser_submit(&mut self) {
@@ -1145,6 +1174,12 @@ impl PackScreen {
             }
             return out;
         }
+        if self.browser.is_some() {
+            // The Modrinth browser is modal and opaque: draw only its own controls so
+            // hidden widgets underneath cannot steal controller D-pad focus targets.
+            self.draw_browser(&mut out, m, mouse, now_ms);
+            return out;
+        }
         let [(tx, ty), (dx, dy), _] = self.header(m);
         d::string_widget(&mut out, m, &self.title, tx, ty, 0);
         d::string_widget(
@@ -1164,12 +1199,20 @@ impl PackScreen {
         for side in 0..2 {
             self.draw_list(&mut out, m, side, mouse);
         }
+        #[cfg(target_abi = "uwp")]
+        let left_footer = if self.browsing_allowed {
+            Text::literal("Browse Modrinth")
+        } else {
+            tr("pack.openFolder")
+        };
+        #[cfg(not(target_abi = "uwp"))]
+        let left_footer = tr("pack.openFolder");
         self.draw_footer(
             &mut out,
             m,
             mouse,
             now_ms,
-            [&tr("pack.openFolder"), &tr("gui.done")],
+            [&left_footer, &tr("gui.done")],
         );
         self.draw_browser(&mut out, m, mouse, now_ms);
         out
@@ -1184,11 +1227,7 @@ impl PackScreen {
         if self.browser.is_some() {
             let (bx, by) = self.back_button();
             if d::inside(point, bx, by, BACK_W, BACK_H) {
-                self.browser = None;
-                self.browser_focus = false;
-                // Back to the vanilla pack screen, which wants no backdrop.
-                self.backdrop = Backdrop::None;
-                self.release_browser_icons();
+                self.close_browser();
                 return Some(Action::None);
             }
             let (qx, qy) = self.browser_search_box();
@@ -1236,17 +1275,7 @@ impl PackScreen {
         }
         let (bx, by) = self.add_button(m);
         if d::inside(point, bx, by, ADD_SIZE, ADD_SIZE) {
-            let mut browser = crate::pack_browser::Browser::new();
-            // Opens on the text already in the search box, so a player who
-            // searched their own packs first keeps the term; it is then the
-            // browser's box that carries it.
-            browser.query = self.search.value.clone();
-            browser.search();
-            self.browser_search.set_value(m, &self.search.value);
-            self.browser_focus = true;
-            self.browser = Some(browser);
-            // Horizon's own screen, so it may ask for the menu panorama.
-            self.backdrop = Backdrop::Panorama;
+            self.open_browser(m);
             return Some(Action::None);
         }
         None
@@ -1388,6 +1417,9 @@ impl PackScreen {
             let (fx, fy, fw, fh) = self.filter_box(i);
             let on = browser.filters.contains(&(i as usize));
             let hover = d::inside(mouse, fx, fy, fw, fh);
+            let rect = [fx as f32, fy as f32, fw as f32, fh as f32];
+            crate::widgets::widget_cursor(hover, true);
+            crate::widgets::target(rect);
             if hover {
                 d::fill(out, fx - 2, fy - 1, fx + fw + 2, fy + fh - 1, CARD_HOVER);
             }
@@ -1397,6 +1429,7 @@ impl PackScreen {
                 d::fill(out, fx + 1, fy + 1, fx + 6, fy + 6, 0xFF_6C_C6_4Bu32 as i32);
             }
             let label = tr(key).with_color(if on { d::WHITE as u32 } else { d::GRAY });
+            crate::widgets::record(&label.plain(), rect, true);
             d::string_widget(out, m, &label, fx + 11, fy - 1, 0);
         }
         let (px, py, pw, ph) = self.browser_area();
@@ -1515,6 +1548,13 @@ impl PackScreen {
             // Drawn rather than the vanilla button sprite, so it can be the
             // green the design asks for.
             let hovered = d::inside(mouse, ix, iy, INSTALL_W, BACK_H);
+            let can_install = !done && !browser.busy;
+            let rect = [ix as f32, iy as f32, INSTALL_W as f32, BACK_H as f32];
+            crate::widgets::widget_cursor(hovered, can_install);
+            crate::widgets::record(&label.plain(), rect, can_install);
+            if can_install {
+                crate::widgets::target(rect);
+            }
             let face = if done {
                 INSTALLED_GREEN
             } else if hovered && !browser.busy {

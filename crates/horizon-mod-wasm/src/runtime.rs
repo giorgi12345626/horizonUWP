@@ -259,6 +259,20 @@ pub(crate) fn engine_config() -> wasmtime::Config {
     config.async_stack_size(
         horizon_guest_stack::GUEST_STACK_BYTES + horizon_guest_stack::HOST_HEADROOM,
     );
+    #[cfg(target_abi = "uwp")]
+    {
+        // Xbox UWP AppContainer enforces W^X without `codeGeneration` and restricts SEH/guard traps.
+        // Run Wasmtime's built-in Pulley64 bytecode interpreter (no PAGE_EXECUTE_READ JIT pages),
+        // software bounds checks (no AddVectoredExceptionHandler), and conservative memory reservation
+        // suited to the 5120 MiB Xbox Dev Mode RAM ceiling.
+        config
+            .target("pulley64")
+            .expect("pulley64 target must be available via wasmtime pulley feature");
+        config.signals_based_traps(false);
+        config.memory_guard_size(0);
+        config.memory_reservation(64 * 1024 * 1024);
+        config.memory_reservation_for_growth(16 * 1024 * 1024);
+    }
     config
 }
 

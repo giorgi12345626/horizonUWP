@@ -58,3 +58,4 @@ msa_client_id.txt
 account_cache.json
 
 horizon-facts-*.zip
+horizon-wasm-std.wasm

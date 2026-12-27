@@ -584,21 +584,85 @@ impl Loading {
             }
         }
         self.drive_menu_mod_browser();
+        self.drive_menu_pack_browser();
         self.restart_menu_resources()
+    }
+    /// The startup menu's Modrinth resource pack browser, as `Game::drive_pack_browser`.
+    fn drive_menu_pack_browser(&mut self) {
+        let Some(screen) = &mut self.menu.options.pack_screen else {
+            return;
+        };
+        let Some(browser) = &mut screen.browser else {
+            return;
+        };
+        let Some(message) = browser.poll() else {
+            return;
+        };
+        if let horizon_client::pack_browser::Message::Results(_) = &message {
+            browser.fetch_icons();
+        }
+        if let horizon_client::pack_browser::Message::Icon(id, png) = &message {
+            let key = horizon_client::pack_screen::icon_texture(id);
+            if let Some(icon) = horizon_client::pack_screen::load_fetched_icon(png) {
+                screen.keep_browser_icon(key, icon);
+            }
+            return;
+        }
+        if let horizon_client::pack_browser::Message::Downloaded(name) = message {
+            log::info!("Horizon: added the resource pack {name}");
+            #[cfg(target_abi = "uwp")]
+            {
+                let pack_id = format!("file/{name}");
+                if !self.settings.resource_packs.iter().any(|p| p == &pack_id) {
+                    self.settings.resource_packs.push(pack_id);
+                }
+                self.save_menu_settings();
+                self.menu.reload_packs = true;
+            }
+            let additional = self.options.as_ref().map_or_else(Vec::new, |options| {
+                super::pack_finders::discover(mod_api::PackType::ClientResources, &options.mods)
+            });
+            self.menu.options.pack_infos = packs::pack_infos(&self.vanilla_root, &[], &additional);
+            self.menu.options.pack_configs = packs::pack_configs(&self.vanilla_root);
+            self.menu.options.pack_selection = self.settings.resource_packs.clone();
+            self.menu.options.pack_screen = None;
+        }
     }
     /// The startup menu's Browse mods, as `Game::drive_mod_browser`.
     fn drive_menu_mod_browser(&mut self) {
         let menu = &mut self.menu;
-        let (installed, changed) = menu.mod_jobs.poll(
+        let outcome = menu.mod_jobs.poll(
             &mut menu.options.mod_browser,
             &mut self.settings.mods,
             false,
         );
-        if changed {
+        if outcome.changed {
             menu.options.layout_changed();
         }
-        if installed {
+        if let Some(change) = outcome.pack_change {
+            match change {
+                super::mod_browser::PackChange::Added(pack_id) => {
+                    if !self.settings.resource_packs.iter().any(|p| p == &pack_id) {
+                        self.settings.resource_packs.push(pack_id);
+                    }
+                }
+                super::mod_browser::PackChange::Removed(pack_id) => {
+                    self.settings.resource_packs.retain(|p| p != &pack_id);
+                }
+            }
             self.settings.save(&Game::options_path());
+            let additional = self.options.as_ref().map_or_else(Vec::new, |options| {
+                super::pack_finders::discover(mod_api::PackType::ClientResources, &options.mods)
+            });
+            self.menu.options.pack_infos = packs::pack_infos(&self.vanilla_root, &[], &additional);
+            self.menu.options.pack_configs = packs::pack_configs(&self.vanilla_root);
+            self.menu.options.pack_selection = self.settings.resource_packs.clone();
+            self.menu.options.pack_screen = None;
+            self.menu.reload_packs = true;
+        }
+        if outcome.mods_changed {
+            self.settings.save(&Game::options_path());
+            self.menu.options.mods_screen = None;
         }
     }
     pub(super) fn apply_menu_settings(&mut self) {
@@ -688,6 +752,8 @@ impl Loading {
         let additional = self.options.as_ref().map_or_else(Vec::new, |options| {
             super::pack_finders::discover(mod_api::PackType::ClientResources, &options.mods)
         });
+        self.menu.options.pack_browser =
+            self.settings.extras.pack_browser || cfg!(target_abi = "uwp");
         self.menu.options.pack_infos = packs::pack_infos(&self.vanilla_root, &[], &additional);
         self.menu.options.pack_selection = self.settings.resource_packs.clone();
         self.menu.options.pack_screen = None;
@@ -782,6 +848,10 @@ impl Loading {
                 Event::InstallMod(id) => {
                     let ui = &mut self.menu.options.mod_browser;
                     self.menu.mod_jobs.install(ui, Game::game_dir(), id);
+                }
+                Event::UninstallMod(id) => {
+                    let ui = &mut self.menu.options.mod_browser;
+                    self.menu.mod_jobs.uninstall(ui, Game::game_dir(), id);
                 }
                 Event::OpenModPage(url) => packs::open_uri(&url),
                 // The startup menu has no screen stack for ConfirmLinkScreen; the link opens

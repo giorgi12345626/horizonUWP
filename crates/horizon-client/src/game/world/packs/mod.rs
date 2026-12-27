@@ -245,7 +245,7 @@ impl Game<'_> {
     pub(super) fn refresh_pack_lists(&mut self) {
         let infos = self.resource_pack_infos();
         let configs = pack_configs(&self.vanilla_root());
-        let browsing = self.settings.extras.pack_browser;
+        let browsing = self.settings.extras.pack_browser || cfg!(target_abi = "uwp");
         let o = &mut self.ui.options;
         o.pack_browser = browsing;
         o.pack_infos = infos;
@@ -288,6 +288,14 @@ impl Game<'_> {
         }
         if let pack_browser::Message::Downloaded(name) = message {
             log::info!("Horizon: added the resource pack {name}");
+            #[cfg(target_abi = "uwp")]
+            {
+                let pack_id = format!("file/{name}");
+                if !self.settings.resource_packs.iter().any(|p| p == &pack_id) {
+                    self.settings.resource_packs.push(pack_id);
+                }
+                self.settings.save(&Self::options_path());
+            }
             // Rebuilding the screen would shut the list; keep it and only
             // refresh what the lists read.
             let selection = self.settings.resource_packs.clone();
@@ -296,6 +304,8 @@ impl Game<'_> {
             self.ui.options.pack_configs = pack_configs(&self.vanilla_root());
             self.ui.options.pack_selection = selection;
             self.ui.options.pack_screen = None;
+            #[cfg(target_abi = "uwp")]
+            self.reload_packs();
         }
     }
     pub(super) fn reload_packs(&mut self) {

@@ -9,7 +9,7 @@ impl Button for ModsButton {
     }
 
     fn shown(&self, title: &Title) -> bool {
-        title.mods > 0
+        cfg!(target_abi = "uwp") || title.mods > 0
     }
 
     fn opens(&self) -> Opens {

@@ -7,8 +7,11 @@
 //! both run on a worker thread and report back over a channel; the screen
 //! only ever polls.
 use std::{
+    io::{Read, Write},
+    net::{SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::mpsc::{Receiver, Sender, channel},
+    time::Duration,
 };
 
 /// Modrinth asks every client to name itself.
@@ -514,24 +517,12 @@ fn resolve_version_file(
     }
 }
 
-/// Fetches the version list, then the pack, and writes it into `dir`.
+/// Fetches the version list, then streams the pack directly into `dir` while verifying SHA-1.
 fn download_pack(project: &str, game_version: &str, dir: &Path) -> Message {
     let (url, name, sha1) = match resolve_version_file(project, game_version, get_text) {
         Ok(found) => found,
         Err(reason) => return Message::Failed(reason),
     };
-    let body = match get_bytes(&url, MAX_PACK_BYTES) {
-        Ok(body) => body,
-        Err(reason) => return Message::Failed(reason),
-    };
-    if let Some(expected) = &sha1 {
-        let found = sha1_hex(&body);
-        if !found.eq_ignore_ascii_case(expected) {
-            return Message::Failed(format!(
-                "the download did not match its checksum ({found} for {expected})"
-            ));
-        }
-    }
     let name = safe_file_name(&name);
     if let Err(e) = std::fs::create_dir_all(dir) {
         return Message::Failed(e.to_string());
@@ -539,10 +530,34 @@ fn download_pack(project: &str, game_version: &str, dir: &Path) -> Message {
     let Some(path) = free_path(dir, &name) else {
         return Message::Failed(format!("{name}: every numbered name is taken"));
     };
-    // Written beside the pack and renamed, so a pack list never sees a
-    // half-written zip.
+    // Stream directly into a `.partial` file beside the pack while computing SHA-1 so large
+    // resource packs never inflate memory on Xbox's 5 GiB budget, then rename into place.
     let partial = path.with_extension("partial");
-    match std::fs::write(&partial, &body).and_then(|()| std::fs::rename(&partial, &path)) {
+    let found_sha1 = match stream_to_file(&url, &partial, MAX_PACK_BYTES as u64) {
+        Ok(hash) => hash,
+        Err(reason) => {
+            let _ = std::fs::remove_file(&partial);
+            return Message::Failed(reason);
+        }
+    };
+    if let Some(expected) = &sha1
+        && !found_sha1.eq_ignore_ascii_case(expected)
+    {
+        let _ = std::fs::remove_file(&partial);
+        return Message::Failed(format!(
+            "the download did not match its checksum ({found_sha1} for {expected})"
+        ));
+    }
+    let rename = std::fs::rename(&partial, &path).or_else(|err| {
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(&path);
+            std::fs::rename(&partial, &path).map_err(|_| err)
+        }
+        #[cfg(not(windows))]
+        Err(err)
+    });
+    match rename {
         Ok(()) => Message::Downloaded(
             path.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -556,10 +571,72 @@ fn download_pack(project: &str, game_version: &str, dir: &Path) -> Message {
 }
 
 /// A pack Modrinth serves is capped: a reply past this is refused rather than
-/// read into memory.
+/// written forever.
 const MAX_PACK_BYTES: usize = 512 * 1024 * 1024;
 /// A project icon is a small image; one past this is not read.
 const MAX_ICON_BYTES: usize = 2 * 1024 * 1024;
+
+/// Interleaves IPv4 and IPv6 addresses so broken IPv6 routes never stall requests on Xbox UWP.
+struct InterleavedResolver;
+
+impl ureq::Resolver for InterleavedResolver {
+    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+        netloc.to_socket_addrs().map(|iter| {
+            let addrs: Vec<SocketAddr> = iter.collect();
+            let Some(first_v6) = addrs.first().map(SocketAddr::is_ipv6) else {
+                return addrs;
+            };
+            let (mut same, mut other): (Vec<_>, Vec<_>) =
+                addrs.into_iter().partition(|a| a.is_ipv6() == first_v6);
+            same.reverse();
+            other.reverse();
+            let mut out = Vec::with_capacity(same.len() + other.len());
+            while !same.is_empty() || !other.is_empty() {
+                out.extend(same.pop());
+                out.extend(other.pop());
+            }
+            out
+        })
+    }
+}
+
+fn http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(30))
+        .timeout_write(Duration::from_secs(15))
+        .redirects(10)
+        .resolver(InterleavedResolver)
+        .user_agent(AGENT)
+        .build()
+}
+
+fn call_with_retry(url: &str) -> Result<ureq::Response, ureq::Error> {
+    let agent = http_agent();
+    let mut attempt = 0u32;
+    loop {
+        match agent.get(url).set("User-Agent", AGENT).call() {
+            Ok(resp) => return Ok(resp),
+            Err(ureq::Error::Status(code, resp)) => {
+                let retryable = code == 429 || (500..=599).contains(&code);
+                if retryable && attempt < 2 {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(500 * u64::from(attempt)));
+                    continue;
+                }
+                return Err(ureq::Error::Status(code, resp));
+            }
+            Err(ureq::Error::Transport(t)) => {
+                if attempt < 2 {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(500 * u64::from(attempt)));
+                    continue;
+                }
+                return Err(ureq::Error::Transport(t));
+            }
+        }
+    }
+}
 
 /// Only HTTPS: a reply names the URLs fetched next (icons, files), and a plain
 /// `http://` one could point anywhere unencrypted, the player's own network
@@ -578,7 +655,8 @@ fn get_text(url: &str) -> Result<String, String> {
 
 /// The text at `url`, `None` when there is nothing there (404).
 fn get_found(url: &str) -> Result<Option<String>, String> {
-    match ureq::get(url).set("User-Agent", AGENT).call() {
+    https_only(url)?;
+    match call_with_retry(url) {
         Ok(response) => response.into_string().map(Some).map_err(|e| e.to_string()),
         Err(ureq::Error::Status(404, _)) => Ok(None),
         Err(e) => Err(e.to_string()),
@@ -586,12 +664,8 @@ fn get_found(url: &str) -> Result<Option<String>, String> {
 }
 
 fn get_bytes(url: &str, max: usize) -> Result<Vec<u8>, String> {
-    use std::io::Read;
     https_only(url)?;
-    let response = ureq::get(url)
-        .set("User-Agent", AGENT)
-        .call()
-        .map_err(|e| e.to_string())?;
+    let response = call_with_retry(url).map_err(|e| e.to_string())?;
     let mut body = Vec::new();
     response
         .into_reader()
@@ -604,8 +678,68 @@ fn get_bytes(url: &str, max: usize) -> Result<Vec<u8>, String> {
     Ok(body)
 }
 
+/// Streams `url` directly to `dest` with a 64 KiB buffer, enforcing `max` bytes and returning its
+/// lowercase SHA-1 hex digest.
+fn stream_to_file(url: &str, dest: &Path, max: u64) -> Result<String, String> {
+    use sha1::Digest;
+    https_only(url)?;
+    let mut last_err = String::new();
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(500 * u64::from(attempt)));
+        }
+        let response = match call_with_retry(url) {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+        let mut reader = response.into_reader();
+        let mut file = match std::fs::File::create(dest) {
+            Ok(f) => f,
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut hasher = sha1::Sha1::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        let mut io_err = None;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n as u64;
+                    if total > max {
+                        let _ = std::fs::remove_file(dest);
+                        return Err(format!("{url} is larger than {max} bytes"));
+                    }
+                    hasher.update(&buf[..n]);
+                    if let Err(e) = file.write_all(&buf[..n]) {
+                        let _ = std::fs::remove_file(dest);
+                        return Err(e.to_string());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    io_err = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(e) = io_err {
+            let _ = std::fs::remove_file(dest);
+            last_err = e;
+            continue;
+        }
+        let digest = hasher.finalize();
+        return Ok(digest.iter().map(|b| format!("{b:02x}")).collect());
+    }
+    Err(last_err)
+}
+
 /// SHA-1 of `bytes` as lowercase hex, for the checksum Modrinth states beside
 /// each file (the `sha1` crate the skins already use).
+#[cfg(test)]
 fn sha1_hex(bytes: &[u8]) -> String {
     crate::skins::sha1(bytes)
         .iter()

@@ -692,6 +692,9 @@ pub fn load_installed(
             let std = std::env::current_exe()
                 .ok()
                 .and_then(|exe| std::fs::read(exe.with_file_name("horizon-wasm-std.wasm")).ok());
+            #[cfg(target_abi = "uwp")]
+            let std =
+                std.or_else(|| std::fs::read(game_dir.join("horizon-wasm-std.wasm")).ok());
             load_available_std(
                 std.as_deref(),
                 packages,

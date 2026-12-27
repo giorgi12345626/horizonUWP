@@ -22,6 +22,11 @@ use crate::dist::{self, Kind, List, Record, Registry, Releases, Roles, Root, Wal
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(target_abi = "uwp")]
+use std::sync::Mutex;
+
+#[cfg(target_abi = "uwp")]
+static UWP_STORE_LOCK: Mutex<()> = Mutex::new(());
 
 /// The root built into every client: its keys and how many must sign a roles file.
 const ROOT_KEYS: &str = include_str!("../root-keys.txt");
@@ -327,6 +332,14 @@ pub fn with_snapshot<T>(
         }
         Err(e) => return then(Err(format!("{}: {e}", path.display()))),
     };
+    #[cfg(target_abi = "uwp")]
+    let read = {
+        let _guard = UWP_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        load(&state, anchor)
+    };
+    #[cfg(not(target_abi = "uwp"))]
     let read = lock
         .lock_shared()
         .map_err(|e| format!("{}: {e}", path.display()))
@@ -371,9 +384,18 @@ fn store(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let written = (|| {
         let mut file = fs::File::create(&temporary)?;
         std::io::Write::write_all(&mut file, bytes)?;
+        #[cfg(not(target_abi = "uwp"))]
         file.sync_all()?;
         drop(file);
-        fs::rename(&temporary, path)?;
+        if let Err(err) = fs::rename(&temporary, path) {
+            #[cfg(windows)]
+            {
+                let _ = fs::remove_file(path);
+                fs::rename(&temporary, path).map_err(|_| err)?;
+            }
+            #[cfg(not(windows))]
+            return Err(err);
+        }
         // The rename is durable once the folder is synced. NTFS journals the rename itself, and
         // Windows can't open a folder as a file to sync it.
         #[cfg(unix)]
@@ -404,9 +426,15 @@ pub fn refresh(
 ) -> Result<Refreshed, String> {
     let state = state_dir(dir, anchor);
     let lock = lock_file(&state)?;
+    #[cfg(not(target_abi = "uwp"))]
     let lock_error = |e: std::io::Error| format!("{}: {e}", state.join(LOCK_FILE).display());
 
+    #[cfg(not(target_abi = "uwp"))]
     lock.lock_shared().map_err(lock_error)?;
+    #[cfg(target_abi = "uwp")]
+    let _read_guard = UWP_STORE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let before = load(&state, anchor)?;
     // Bases are transport only: what they serve is verified under the current roles. So a list
     // the roles have superseded still points at hosts worth trying.
@@ -424,7 +452,10 @@ pub fn refresh(
             _ => {}
         }
     }
+    #[cfg(not(target_abi = "uwp"))]
     lock.unlock().map_err(lock_error)?;
+    #[cfg(target_abi = "uwp")]
+    drop(_read_guard);
 
     // Fetched with no lock held, keeping only what verifies: the first good copy of each roles
     // epoch, and the highest good copy of each list.
@@ -482,7 +513,12 @@ pub fn refresh(
     });
 
     // The commit: the state as it is now, raised by what was fetched, with no network.
+    #[cfg(not(target_abi = "uwp"))]
     lock.lock().map_err(lock_error)?;
+    #[cfg(target_abi = "uwp")]
+    let _commit_guard = UWP_STORE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let (start, stored) = starting_roles_in(&state, anchor)?;
     let mut beyond = false;
     let walk = dist::walk(start, |epoch| {

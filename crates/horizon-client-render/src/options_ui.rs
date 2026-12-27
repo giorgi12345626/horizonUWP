@@ -1653,9 +1653,14 @@ pub(crate) enum Act {
     NativeSetting(usize, usize),
     /// Browse mods: the page of listing `.0` of `mod_browser`.
     ModProject(usize),
+    /// Reload the mod registry index from `Page::ModBrowser`.
+    RefreshMods,
     /// The open project page's Install or Update.
     InstallMod,
+    /// Remove an installed mod or resource pack from the project page (Xbox UWP).
+    UninstallMod,
     /// The open project page's page on the website.
+    #[allow(dead_code)]
     OpenModPage,
     /// Accessibility's "Accessibility Help" link
     /// (`AccessibilityOptionsScreen.addFooter`'s openLinkButton).
@@ -1802,6 +1807,8 @@ pub enum Event {
     BrowseMods,
     /// Install (or update) the registry's content mod with this id.
     InstallMod(String),
+    /// Remove an installed registry mod or resource pack with this id.
+    UninstallMod(String),
     /// Open a registry project's page on the website.
     OpenModPage(String),
     /// Accessibility's Help link: confirm and open
@@ -2710,7 +2717,13 @@ impl OptionsUi {
                 return vec![Row::Note(lang::get("horizon.mods.browse.loading"))];
             }
             Status::Failed(why) => {
-                return vec![Row::Note(lang::tr("horizon.mods.browse.failed", &[why]))];
+                return vec![
+                    Row::Note(lang::tr("horizon.mods.browse.failed", &[why])),
+                    Row::Buttons(
+                        button(0.0, 0.0, 200.0, Text::literal("Retry"), Act::RefreshMods),
+                        None,
+                    ),
+                ];
             }
             Status::Ready => {}
         }
@@ -2721,7 +2734,12 @@ impl OptionsUi {
         let mut rows = Vec::new();
         for i in found {
             let l = &b.listings[i];
-            let mut label = Text::literal(format!("{} {}", l.name, l.version));
+            let title = if l.badge.is_empty() {
+                format!("{} {}", l.name, l.version)
+            } else {
+                format!("{} {} {}", l.badge, l.name, l.version)
+            };
+            let mut label = Text::literal(title);
             if l.has_update() {
                 label = label.append(tr("horizon.mods.browse.has_update"));
             } else if l.installed.is_some() {
@@ -2742,7 +2760,21 @@ impl OptionsUi {
         let Some(l) = b.listing(&self.mod_project) else {
             return vec![Row::Note(lang::get("horizon.mods.browse.none"))];
         };
-        let mut rows = vec![Row::Note(format!("{} {}", l.name, l.version))];
+        let heading = if l.badge.is_empty() {
+            format!("{} {}", l.name, l.version)
+        } else {
+            format!("{} {} {}", l.badge, l.name, l.version)
+        };
+        let mut rows = vec![Row::Note(heading)];
+        if l.is_wasm {
+            rows.push(Row::Note(
+                "WebAssembly mod (Pulley64 sandbox) · Restart required after install/remove".into(),
+            ));
+        } else if l.is_resourcepack {
+            rows.push(Row::Note(
+                "Resource pack · Applies immediately on install".into(),
+            ));
+        }
         let by = [
             lang::tr("horizon.mods.browse.by", &[&l.authors.join(", ")]),
             l.license.clone(),
@@ -2764,29 +2796,38 @@ impl OptionsUi {
             rows.push(Row::Note(labels.join(", ")));
         }
         let installing = b.installing.as_deref() == Some(l.id.as_str());
-        let install = match (&l.installed, installing) {
-            (_, true) => inactive(button(
+        let uninstalling = b.uninstalling.as_deref() == Some(l.id.as_str());
+        let busy = installing || uninstalling;
+        let install = match (&l.installed, installing, uninstalling) {
+            (_, true, _) => inactive(button(
                 0.0,
                 0.0,
                 150.0,
                 tr("horizon.mods.browse.installing"),
                 Act::None,
             )),
-            (None, false) => button(
+            (_, false, true) => inactive(button(
+                0.0,
+                0.0,
+                150.0,
+                Text::literal("Removing..."),
+                Act::None,
+            )),
+            (None, false, false) => button(
                 0.0,
                 0.0,
                 150.0,
                 tr("horizon.mods.browse.install"),
                 Act::InstallMod,
             ),
-            (Some(_), false) if l.has_update() => button(
+            (Some(_), false, false) if l.has_update() => button(
                 0.0,
                 0.0,
                 150.0,
                 tr("horizon.mods.browse.update"),
                 Act::InstallMod,
             ),
-            (Some(_), false) => inactive(button(
+            (Some(_), false, false) => inactive(button(
                 0.0,
                 0.0,
                 150.0,
@@ -2794,14 +2835,23 @@ impl OptionsUi {
                 Act::None,
             )),
         };
-        let page = button(
-            0.0,
-            0.0,
-            150.0,
-            tr("horizon.mods.browse.open_page"),
-            Act::OpenModPage,
-        );
-        rows.push(Row::Buttons(install, Some(page)));
+        #[cfg(target_abi = "uwp")]
+        let second = l.installed.as_ref().map(|_| {
+            let btn = button(0.0, 0.0, 150.0, Text::literal("Uninstall"), Act::UninstallMod);
+            if busy { inactive(btn) } else { btn }
+        });
+        #[cfg(not(target_abi = "uwp"))]
+        let second = {
+            let _ = busy;
+            Some(button(
+                0.0,
+                0.0,
+                150.0,
+                tr("horizon.mods.browse.open_page"),
+                Act::OpenModPage,
+            ))
+        };
+        rows.push(Row::Buttons(install, second));
         if let Some((message, _)) = &b.message {
             rows.extend(wrap(message, 64).into_iter().map(Row::Note));
         }
@@ -3481,6 +3531,10 @@ impl OptionsUi {
             match action {
                 Do::None => {}
                 Do::OpenFolder => events.push(Event::OpenModFolder),
+                Do::Browse => {
+                    self.push(Page::ModBrowser);
+                    events.push(Event::BrowseMods);
+                }
                 Do::Back => events.extend(self.back(s)),
                 Do::Config(i) => {
                     self.push(Page::NativeMod(i));
@@ -3719,12 +3773,21 @@ impl OptionsUi {
                         Act::ModProject(i) => {
                             if let Some(listing) = self.mod_browser.listings.get(*i) {
                                 self.mod_project = listing.id.clone();
+                                self.mod_browser.message = None;
                                 self.push(Page::ModProject);
                             }
+                        }
+                        Act::RefreshMods => {
+                            self.mod_browser.message = None;
+                            events.push(Event::BrowseMods);
                         }
                         Act::InstallMod => {
                             self.mod_browser.message = None;
                             events.push(Event::InstallMod(self.mod_project.clone()));
+                        }
+                        Act::UninstallMod => {
+                            self.mod_browser.message = None;
+                            events.push(Event::UninstallMod(self.mod_project.clone()));
                         }
                         Act::OpenModPage => {
                             if let Some(l) = self.mod_browser.listing(&self.mod_project) {
@@ -4385,6 +4448,16 @@ impl OptionsUi {
                     p.cancel_confirm(&m);
                     return Vec::new();
                 }
+                // Modrinth browser modal: Escape / B returns to the pack lists,
+                // Enter (including OSK Done) submits the search query.
+                K::Escape if p.browser_typing() => {
+                    p.close_browser();
+                    return Vec::new();
+                }
+                K::Enter | K::NumpadEnter if p.browser_typing() => {
+                    p.browser_submit();
+                    return Vec::new();
+                }
                 K::Backspace => {
                     p.erase(&m, 1);
                     return Vec::new();
@@ -4777,12 +4850,21 @@ impl OptionsUi {
                         Act::ModProject(i) => {
                             if let Some(listing) = self.mod_browser.listings.get(i) {
                                 self.mod_project = listing.id.clone();
+                                self.mod_browser.message = None;
                                 self.push(Page::ModProject);
                             }
+                        }
+                        Act::RefreshMods => {
+                            self.mod_browser.message = None;
+                            events.push(Event::BrowseMods);
                         }
                         Act::InstallMod => {
                             self.mod_browser.message = None;
                             events.push(Event::InstallMod(self.mod_project.clone()));
+                        }
+                        Act::UninstallMod => {
+                            self.mod_browser.message = None;
+                            events.push(Event::UninstallMod(self.mod_project.clone()));
                         }
                         Act::OpenModPage => {
                             if let Some(l) = self.mod_browser.listing(&self.mod_project) {

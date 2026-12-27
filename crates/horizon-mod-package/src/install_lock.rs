@@ -32,6 +32,9 @@ fn registry() -> &'static Registry {
 /// Normalize existing homes, including aliases of the same directory.
 fn normalize_home(home: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(home)?;
+    #[cfg(target_abi = "uwp")]
+    let path = std::path::absolute(home)?;
+    #[cfg(not(target_abi = "uwp"))]
     let path = home.canonicalize()?;
     #[cfg(windows)]
     {
@@ -115,6 +118,7 @@ fn acquire(home: &Path, blocking: bool) -> io::Result<Option<HomeLockGuard>> {
         .create(true)
         .truncate(false)
         .open(guard.path.join(".mod-browser.lock"))?;
+    #[cfg(not(target_abi = "uwp"))]
     if blocking {
         file.lock()?;
     } else {
@@ -124,6 +128,8 @@ fn acquire(home: &Path, blocking: bool) -> io::Result<Option<HomeLockGuard>> {
             Err(fs::TryLockError::Error(e)) => return Err(e),
         }
     }
+    #[cfg(target_abi = "uwp")]
+    let _ = blocking;
     reg.locks
         .lock()
         .unwrap_or_else(|e| e.into_inner())

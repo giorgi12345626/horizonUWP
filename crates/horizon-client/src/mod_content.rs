@@ -3760,18 +3760,30 @@ fn link_file(
     at: &Path,
     hard_link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let symlink = fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink());
-    if !symlink && hard_link(target, at).is_ok() {
-        return Ok(());
+    #[cfg(not(target_abi = "uwp"))]
+    {
+        let symlink = fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink());
+        if !symlink && hard_link(target, at).is_ok() {
+            return Ok(());
+        }
     }
+    #[cfg(target_abi = "uwp")]
+    let _ = hard_link;
     // The root's own bytes, not the base's: they too reach the disk before the root counts.
     // Flushed through the writing handle, before a read-only file's permissions are copied.
     let mut from = fs::File::open(target)?;
     // Never through an existing name, which may be a link to the base's own file.
     let mut copy = fs::File::create_new(at)?;
     std::io::copy(&mut from, &mut copy)?;
-    copy.sync_all()?;
-    copy.set_permissions(from.metadata()?.permissions())
+    // On Xbox UWP AppContainer, per-file sync_all() across ~28,000 base files stalls console I/O
+    // for minutes if junctions/hard_links are unavailable; root_check::publish still verifies
+    // generated mod files before publishing the overlay stamp.
+    #[cfg(not(target_abi = "uwp"))]
+    {
+        copy.sync_all()?;
+        copy.set_permissions(from.metadata()?.permissions())?;
+    }
+    Ok(())
 }
 
 mod root_check;

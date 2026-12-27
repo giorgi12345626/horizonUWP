@@ -1,5 +1,5 @@
 //! Options > Mods > Browse mods (docs/design/mod-hotload.md): reading the
-//! registry's index and installing a content mod run on a worker
+//! registry's index and installing/uninstalling a mod run on a worker
 //! (`horizon_client::mod_registry`); each frame takes what it finished into the
 //! options screen's `mod_browser`. The window's game and the startup menu each
 //! have one.
@@ -8,7 +8,7 @@ use horizon_client::{
     lang,
     mod_browser::{Listing, ModBrowser, Status},
     mod_list::ModList,
-    mod_registry::{self, Done},
+    mod_registry::{self, Done, Removed},
 };
 use horizon_mod_package::index::Index;
 use std::path::PathBuf;
@@ -17,11 +17,29 @@ use std::sync::{
     mpsc::{Receiver, TryRecvError, channel},
 };
 
-/// What the worker sends back: the index and its listings, or an install's
-/// outcome with the listings after it.
+/// Resource pack selection change produced by installing or removing a Horizon
+/// registry resource pack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PackChange {
+    Added(String),
+    Removed(String),
+}
+
+/// Outcome of polling [`Jobs`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct PollOutcome {
+    pub(super) mods_changed: bool,
+    pub(super) changed: bool,
+    pub(super) pack_change: Option<PackChange>,
+    pub(super) needs_restart: bool,
+}
+
+/// What the worker sends back: the index and its listings, an install's
+/// outcome, or an uninstall's outcome with the refreshed listings.
 enum Finished {
     Index(Result<(Arc<Index>, Vec<Listing>), String>),
     Installed(Result<Done, String>, Option<Arc<Index>>, Vec<Listing>),
+    Removed(Result<Removed, String>, Option<Arc<Index>>, Vec<Listing>),
 }
 
 /// One job at a time, and the index read last.
@@ -32,8 +50,8 @@ pub(super) struct Jobs {
 }
 
 impl Jobs {
-    /// Browse mods opened: the index, read again (the copy the launcher
-    /// verified, or a test registry).
+    /// Browse mods opened: the index, read again (on desktop, the copy the
+    /// launcher verified; on Xbox UWP, refreshed and verified autonomously).
     pub(super) fn browse(&mut self, ui: &mut ModBrowser, home: PathBuf) {
         if self.running.is_some() {
             return;
@@ -53,7 +71,7 @@ impl Jobs {
         });
     }
 
-    /// Install or update `id`, from the index as the launcher verified it now.
+    /// Install or update `id` (and its required non-native dependencies on UWP).
     pub(super) fn install(&mut self, ui: &mut ModBrowser, home: PathBuf, id: String) {
         let Some(index) = self.index.clone() else {
             return;
@@ -75,49 +93,73 @@ impl Jobs {
         });
     }
 
-    /// What the worker finished: `(installed, changed)`. An installed mod is
-    /// turned on in `mods`; the caller saves the settings and lists the mods
-    /// again for `installed`, and lays the Browse mods page out again for
-    /// `changed`, which covers a listing's content too, not just its count.
+    /// Uninstall an installed mod or resource pack `id`.
+    pub(super) fn uninstall(&mut self, ui: &mut ModBrowser, home: PathBuf, id: String) {
+        if self.running.is_some() {
+            return;
+        }
+        let index = self.index.clone();
+        ui.uninstalling = Some(id.clone());
+        ui.message = None;
+        let (send, receive) = channel();
+        self.running = Some(receive);
+        spawn("mod-browser-uninstall", move || {
+            let (removed, index) = mod_registry::uninstall_current(index, &home, &id);
+            let listings = index
+                .as_ref()
+                .map_or_else(Vec::new, |index| mod_registry::listings(index, &home));
+            let _ = send.send(Finished::Removed(removed, index, listings));
+        });
+    }
+
+    /// What the worker finished. An installed mod is turned on in `mods`; the
+    /// caller saves the settings and refreshes mods/packs as indicated.
     /// Completion waits while a world owns its frozen registry set.
     pub(super) fn poll(
         &mut self,
         ui: &mut ModBrowser,
         mods: &mut ModList,
         in_world: bool,
-    ) -> (bool, bool) {
+    ) -> PollOutcome {
         if in_world {
-            return (false, false);
+            return PollOutcome::default();
         }
         let Some(running) = &self.running else {
-            return (false, false);
+            return PollOutcome::default();
         };
         let finished = match running.try_recv() {
             Ok(finished) => finished,
-            Err(TryRecvError::Empty) => return (false, false),
+            Err(TryRecvError::Empty) => return PollOutcome::default(),
             Err(TryRecvError::Disconnected) => {
                 self.running = None;
-                let changed = ui.installing.is_some() || ui.status == Status::Loading;
+                let changed = ui.installing.is_some()
+                    || ui.uninstalling.is_some()
+                    || ui.status == Status::Loading;
                 ui.installing = None;
+                ui.uninstalling = None;
                 if ui.status == Status::Loading {
                     ui.status = Status::Failed("the worker stopped".into());
                 }
-                return (false, changed);
+                return PollOutcome {
+                    changed,
+                    ..PollOutcome::default()
+                };
             }
         };
         let before = (
             ui.status.clone(),
             ui.listings.clone(),
             ui.installing.clone(),
+            ui.uninstalling.clone(),
             ui.message.clone(),
         );
         self.running = None;
-        let installed = match finished {
+        let mut outcome = PollOutcome::default();
+        match finished {
             Finished::Index(Ok((index, listings))) => {
                 self.index = Some(index);
                 ui.listings = listings;
                 ui.status = Status::Ready;
-                false
             }
             // The launcher may have withdrawn the index: what it listed goes.
             Finished::Index(Err(why)) => {
@@ -125,7 +167,6 @@ impl Jobs {
                 self.index = None;
                 ui.listings.clear();
                 ui.status = Status::Failed(why);
-                false
             }
             Finished::Installed(done, index, listings) => {
                 self.index = index;
@@ -134,37 +175,97 @@ impl Jobs {
                 match done {
                     Ok(done) => {
                         log::info!(
-                            "Horizon: installed the mod {} {} from the registry ({})",
+                            "Horizon: installed {} {} from the registry ({}, wasm={}, pack={}, deps={:?})",
                             done.id,
                             done.version,
-                            if done.verified { "signed" } else { "unsigned" }
+                            if done.verified { "signed" } else { "unsigned" },
+                            done.is_wasm,
+                            done.is_resourcepack,
+                            done.installed_deps,
                         );
-                        mods.enabled.insert(done.id.clone());
-                        mods.disabled.remove(&done.id);
                         let name = ui
                             .listing(&done.id)
                             .map_or(done.id.clone(), |l| l.name.clone());
-                        let text = lang::tr("horizon.mods.browse.done", &[&name, &done.version]);
-                        ui.message = Some((text, true));
-                        true
+                        if done.is_resourcepack {
+                            outcome.pack_change =
+                                Some(PackChange::Added(format!("file/{}.zip", done.id)));
+                            let text = format!("{name} {} installed and applied.", done.version);
+                            ui.message = Some((text, true));
+                        } else {
+                            for dep in &done.installed_deps {
+                                mods.enabled.insert(dep.clone());
+                                mods.disabled.remove(dep);
+                            }
+                            mods.enabled.insert(done.id.clone());
+                            mods.disabled.remove(&done.id);
+                            let mut text =
+                                lang::tr("horizon.mods.browse.done", &[&name, &done.version]);
+                            if !done.installed_deps.is_empty() {
+                                text.push_str(&format!(
+                                    " (+{} dependencies)",
+                                    done.installed_deps.len()
+                                ));
+                            }
+                            if done.needs_restart {
+                                text.push_str(" Restart Horizon Xbox to load this mod.");
+                                outcome.needs_restart = true;
+                            }
+                            ui.message = Some((text, true));
+                            outcome.mods_changed = true;
+                        }
                     }
                     Err(why) => {
                         log::warn!("Horizon: a registry mod wasn't installed: {why}");
                         let text = lang::tr("horizon.mods.browse.install_failed", &[&why]);
                         ui.message = Some((text, false));
-                        false
                     }
                 }
             }
-        };
-        let changed = before
+            Finished::Removed(removed, index, listings) => {
+                self.index = index;
+                ui.uninstalling = None;
+                ui.listings = listings;
+                match removed {
+                    Ok(removed) => {
+                        log::info!(
+                            "Horizon: removed {} (wasm={}, pack={})",
+                            removed.id,
+                            removed.is_wasm,
+                            removed.is_resourcepack
+                        );
+                        if removed.is_resourcepack {
+                            outcome.pack_change =
+                                Some(PackChange::Removed(format!("file/{}.zip", removed.id)));
+                            ui.message =
+                                Some((format!("Removed resource pack {}.", removed.name), true));
+                        } else {
+                            mods.enabled.remove(&removed.id);
+                            mods.disabled.remove(&removed.id);
+                            let mut text = format!("Removed {}.", removed.name);
+                            if removed.needs_restart {
+                                text.push_str(" Restart Horizon Xbox to finish unloading it.");
+                                outcome.needs_restart = true;
+                            }
+                            ui.message = Some((text, true));
+                            outcome.mods_changed = true;
+                        }
+                    }
+                    Err(why) => {
+                        log::warn!("Horizon: a registry mod wasn't removed: {why}");
+                        ui.message = Some((format!("Couldn't remove it: {why}"), false));
+                    }
+                }
+            }
+        }
+        outcome.changed = before
             != (
                 ui.status.clone(),
                 ui.listings.clone(),
                 ui.installing.clone(),
+                ui.uninstalling.clone(),
                 ui.message.clone(),
             );
-        (installed, changed)
+        outcome
     }
 }
 
@@ -179,25 +280,43 @@ impl Game<'_> {
     pub(super) fn drive_mod_browser(&mut self) {
         // The Browse mods page's layout reads the browser: a worker's answer
         // arriving makes the built page again at its next draw.
-        let (installed, changed) = self.mod_jobs.poll(
+        let outcome = self.mod_jobs.poll(
             &mut self.ui.options.mod_browser,
             &mut self.settings.mods,
             self.player.is_some(),
         );
-        if changed {
+        if outcome.changed {
             self.ui.options.layout_changed();
         }
-        if installed {
+        if let Some(change) = outcome.pack_change {
+            match change {
+                PackChange::Added(pack_id) => {
+                    if !self.settings.resource_packs.iter().any(|p| p == &pack_id) {
+                        self.settings.resource_packs.push(pack_id);
+                    }
+                }
+                PackChange::Removed(pack_id) => {
+                    self.settings.resource_packs.retain(|p| p != &pack_id);
+                }
+            }
             self.settings.save(&Self::options_path());
+            self.refresh_pack_lists();
+            self.reload_packs();
+        }
+        if outcome.mods_changed {
+            self.settings.save(&Self::options_path());
+            self.ui.options.mods_screen = None;
             self.mods.startup_packages = None;
             self.start_mods();
             self.switch_mods();
             // A mod with blocks, items or worldgen waits for a restart: the
             // project page says so instead of "installed and on".
-            if let (Some(note), Some((message, _))) = (
-                &self.ui.options.mods_note,
-                &mut self.ui.options.mod_browser.message,
-            ) {
+            if !outcome.needs_restart
+                && let (Some(note), Some((message, _))) = (
+                    &self.ui.options.mods_note,
+                    &mut self.ui.options.mod_browser.message,
+                )
+            {
                 *message = format!("{message} {note}");
             }
         }
@@ -220,27 +339,27 @@ mod tests {
             ..ModBrowser::default()
         };
         let mut mods = ModList::default();
-        assert_eq!(jobs.poll(&mut ui, &mut mods, false), (false, false));
+        assert_eq!(jobs.poll(&mut ui, &mut mods, false), PollOutcome::default());
         send.send(Finished::Index(Err("offline".into()))).unwrap();
-        assert_eq!(jobs.poll(&mut ui, &mut mods, false), (false, true));
+        assert!(jobs.poll(&mut ui, &mut mods, false).changed);
         assert_eq!(ui.status, Status::Failed("offline".into()));
-        assert_eq!(jobs.poll(&mut ui, &mut mods, false), (false, false));
+        assert_eq!(jobs.poll(&mut ui, &mut mods, false), PollOutcome::default());
 
         let (send, receive) = channel();
         jobs.running = Some(receive);
         ui.status = Status::Loading;
         ui.installing = Some("ruby".into());
         drop(send);
-        assert_eq!(jobs.poll(&mut ui, &mut mods, false), (false, true));
+        assert!(jobs.poll(&mut ui, &mut mods, false).changed);
         assert!(ui.installing.is_none());
         assert_eq!(ui.status, Status::Failed("the worker stopped".into()));
-        assert_eq!(jobs.poll(&mut ui, &mut mods, false), (false, false));
+        assert_eq!(jobs.poll(&mut ui, &mut mods, false), PollOutcome::default());
 
         let (send, receive) = channel();
         jobs.running = Some(receive);
         ui.status = Status::Ready;
         drop(send);
-        assert_eq!(jobs.poll(&mut ui, &mut mods, false), (false, false));
+        assert_eq!(jobs.poll(&mut ui, &mut mods, false), PollOutcome::default());
         assert_eq!(ui.status, Status::Ready);
 
         let (send, receive) = channel();
@@ -248,7 +367,7 @@ mod tests {
         ui.installing = Some("ruby".into());
         send.send(Finished::Installed(Err("offline".into()), None, Vec::new()))
             .unwrap();
-        assert_eq!(jobs.poll(&mut ui, &mut mods, false), (false, true));
+        assert!(jobs.poll(&mut ui, &mut mods, false).changed);
         assert!(ui.installing.is_none());
         assert!(matches!(ui.message, Some((_, false))));
         assert!(mods.enabled.is_empty());
@@ -272,7 +391,7 @@ mod tests {
         };
         let mut mods = ModList::default();
         send.send(Finished::Index(Err("withdrawn".into()))).unwrap();
-        assert_eq!(jobs.poll(&mut ui, &mut mods, false), (false, true));
+        assert!(jobs.poll(&mut ui, &mut mods, false).changed);
         assert!(ui.listings.is_empty() && jobs.index.is_none());
         assert_eq!(ui.status, Status::Failed("withdrawn".into()));
     }
@@ -292,16 +411,20 @@ mod tests {
                 id: "ruby".into(),
                 version: "1.0".into(),
                 verified: false,
+                is_wasm: false,
+                is_resourcepack: false,
+                needs_restart: false,
+                installed_deps: Vec::new(),
             }),
             None,
             Vec::new(),
         ))
         .unwrap();
-        assert_eq!(jobs.poll(&mut ui, &mut mods, true), (false, false));
+        assert_eq!(jobs.poll(&mut ui, &mut mods, true), PollOutcome::default());
         assert!(mods.enabled.is_empty());
         assert!(mods.disabled.contains("ruby"));
         assert!(jobs.running.is_some());
-        assert!(jobs.poll(&mut ui, &mut mods, false).0);
+        assert!(jobs.poll(&mut ui, &mut mods, false).mods_changed);
         assert!(mods.enabled.contains("ruby"));
         assert!(!mods.disabled.contains("ruby"));
         assert!(jobs.running.is_none());

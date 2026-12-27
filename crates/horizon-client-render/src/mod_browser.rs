@@ -25,6 +25,12 @@ pub struct Listing {
     pub page: String,
     /// The version installed in this game folder, if any.
     pub installed: Option<String>,
+    /// Short type badge shown in lists (`"[WASM]"`, `"[Content]"`, `"[Pack]"`), empty if omitted.
+    pub badge: String,
+    /// True when the version carries a WebAssembly module (`mod.wasm`).
+    pub is_wasm: bool,
+    /// True when the listing is a resource pack rather than a `.hmod`.
+    pub is_resourcepack: bool,
 }
 
 impl Listing {
@@ -69,6 +75,8 @@ pub struct ModBrowser {
     pub listings: Vec<Listing>,
     /// The project an install runs for.
     pub installing: Option<String>,
+    /// The project an uninstall runs for.
+    pub uninstalling: Option<String>,
     /// The last install's outcome, already translated, for the page it ran on.
     pub message: Option<(String, bool)>,
 }

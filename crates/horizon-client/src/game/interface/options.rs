@@ -692,6 +692,24 @@ impl Game<'_> {
                     if self.player.is_none() {
                         let ui = &mut self.ui.options.mod_browser;
                         self.mod_jobs.install(ui, Self::game_dir(), id);
+                    } else {
+                        self.ui.options.mod_browser.message = Some((
+                            "Return to the Title Screen to install or remove mods.".into(),
+                            false,
+                        ));
+                        self.ui.options.layout_changed();
+                    }
+                }
+                Event::UninstallMod(id) => {
+                    if self.player.is_none() {
+                        let ui = &mut self.ui.options.mod_browser;
+                        self.mod_jobs.uninstall(ui, Self::game_dir(), id);
+                    } else {
+                        self.ui.options.mod_browser.message = Some((
+                            "Return to the Title Screen to install or remove mods.".into(),
+                            false,
+                        ));
+                        self.ui.options.layout_changed();
                     }
                 }
                 // The website, through ConfirmLinkScreen as other links.

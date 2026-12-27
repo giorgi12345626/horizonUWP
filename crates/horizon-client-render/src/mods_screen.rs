@@ -51,6 +51,8 @@ pub enum Action {
     None,
     /// The Open Mods Folder button.
     OpenFolder,
+    /// The Browse Mods button (shown in the footer on Xbox UWP).
+    Browse,
     /// The Back button.
     Back,
     /// Config: the settings page of the native mod at this index of `ModList::installed`.
@@ -753,7 +755,14 @@ impl ModsScreen {
             if hit(r, x, y) {
                 self.search.focused = false;
                 let action = if i == 0 {
-                    Action::OpenFolder
+                    #[cfg(target_abi = "uwp")]
+                    {
+                        Action::Browse
+                    }
+                    #[cfg(not(target_abi = "uwp"))]
+                    {
+                        Action::OpenFolder
+                    }
                 } else {
                     Action::Back
                 };
@@ -1092,7 +1101,11 @@ impl ModsScreen {
         }
 
         // The footer.
-        let labels = [tr("horizon.mods.open_folder"), tr("gui.back")];
+        #[cfg(target_abi = "uwp")]
+        let left_footer = tr("horizon.mods.browse");
+        #[cfg(not(target_abi = "uwp"))]
+        let left_footer = tr("horizon.mods.open_folder");
+        let labels = [left_footer, tr("gui.back")];
         for (i, (r, label)) in g.footer.into_iter().zip(&labels).enumerate() {
             let hover = d::inside(mouse, r[0], r[1], r[2], r[3]);
             crate::widgets::widget_cursor(hover, true);

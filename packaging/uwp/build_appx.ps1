@@ -9,6 +9,7 @@ param(
     [string]$PfxPath = "",
     [string]$PfxPassword = "HorizonDevPass!",
     [string]$FactsZipPath = "",
+    [string]$WasmStdPath = "",
     [switch]$SkipBuild,
     [switch]$SkipSign
 )
@@ -55,6 +56,15 @@ New-Item -ItemType Directory -Path $AssetsDir -Force | Out-Null
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 
 Copy-Item $ExePath (Join-Path $StageDir "$Bin.exe") -Force
+
+if ($WasmStdPath) {
+    if (-not (Test-Path $WasmStdPath)) { throw "Provided -WasmStdPath not found: $WasmStdPath" }
+    $ResolvedWasmStd = (Resolve-Path $WasmStdPath).Path
+    $StagedWasmStd = Join-Path $StageDir "horizon-wasm-std.wasm"
+    Copy-Item $ResolvedWasmStd $StagedWasmStd -Force
+    $wasmMb = [math]::Round((Get-Item $StagedWasmStd).Length / 1MB, 2)
+    Write-Host "Bundled WASM std runtime: $StagedWasmStd ($wasmMb MB)"
+}
 
 # Generate staged AppxManifest.xml with requested identity/display parameters
 [xml]$manifestXml = Get-Content (Join-Path $PSScriptRoot "AppxManifest.xml") -Raw -Encoding UTF8

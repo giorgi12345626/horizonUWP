@@ -158,9 +158,21 @@ impl OptionsUi {
                 ];
                 // horizon-extras: without it, vanilla's last row instead of Horizon Settings and
                 // Mods: Telemetry Data (greyed: nothing is sent) and Credits & Attribution.
+                // On Xbox UWP, expose Mods (for the in-game mod browser) without enabling
+                // desktop Horizon Settings, friends, cosmetics or telemetry.
                 let plain;
                 let entries: &[_] = if horizon_extras() {
                     &entries
+                } else if cfg!(target_abi = "uwp") {
+                    plain = [
+                        &entries[..entries.len() - 3],
+                        &[
+                            ("horizon.pages.open.mods", Some(Page::Mods)),
+                            ("options.credits_and_attribution", Some(Page::Credits)),
+                        ],
+                    ]
+                    .concat();
+                    &plain
                 } else {
                     plain = [
                         &entries[..entries.len() - 3],

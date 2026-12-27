@@ -1,0 +1,288 @@
+name: Xbox UWP Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Cargo build profile (xbox-release recommended for 16 GB runner)
+        required: false
+        type: choice
+        default: xbox-release
+        options:
+          - xbox-release
+          - release
+
+permissions:
+  contents: read
+
+jobs:
+  build-xbox-uwp:
+    name: Build horizon-client.exe (x86_64-uwp-windows-msvc / ${{ inputs.profile || 'xbox-release' }})
+    runs-on: windows-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Free disk space on runner
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          Write-Host "=== Disk space BEFORE cleanup ==="
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{N="UsedGB";E={[math]::Round($_.Used/1GB,2)} }, @{N="FreeGB";E={[math]::Round($_.Free/1GB,2)} } -AutoSize
+
+          $pathsToRemove = @(
+            "C:\Android",
+            "C:\hostedtoolcache\windows\Boost",
+            "C:\hostedtoolcache\windows\CodeQL",
+            "C:\ghcup",
+            "C:\Strawberry",
+            "C:\msys64"
+          )
+
+          foreach ($path in $pathsToRemove) {
+            if (Test-Path -LiteralPath $path) {
+              Write-Host "Removing $path ..."
+              cmd /c "rmdir /s /q `"$path`"" 2>$null
+              $global:LASTEXITCODE = 0
+              if (Test-Path -LiteralPath $path) {
+                Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            }
+          }
+
+          Write-Host "=== Disk space AFTER cleanup ==="
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{N="UsedGB";E={[math]::Round($_.Used/1GB,2)} }, @{N="FreeGB";E={[math]::Round($_.Free/1GB,2)} } -AutoSize
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Verify MSVC link.exe, dumpbin.exe, and Windows SDK UWP libraries
+        run: |
+          $ErrorActionPreference = "Stop"
+          $link = Get-Command link.exe -ErrorAction Stop
+          $dumpbin = Get-Command dumpbin.exe -ErrorAction Stop
+          Write-Host "link.exe:    $($link.Source)"
+          Write-Host "dumpbin.exe: $($dumpbin.Source)"
+          Write-Host "VCToolsInstallDir: $env:VCToolsInstallDir"
+          Write-Host "WindowsSdkDir:     $env:WindowsSdkDir"
+          Write-Host "WindowsSDKVersion: $env:WindowsSDKVersion"
+
+          $sdkUmX64 = $null
+          if ($env:WindowsSdkDir -and $env:WindowsSDKVersion) {
+            $candidate = Join-Path $env:WindowsSdkDir "Lib\$($env:WindowsSDKVersion.TrimEnd('\'))\um\x64"
+            if (Test-Path -LiteralPath $candidate) {
+              $sdkUmX64 = $candidate
+            }
+          }
+          if (-not $sdkUmX64) {
+            $found = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Lib\*\um\x64\WindowsApp.lib" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+            if ($found) { $sdkUmX64 = $found.DirectoryName }
+          }
+          if (-not $sdkUmX64) {
+            throw "Windows SDK x64 library directory (um\x64) not found."
+          }
+
+          foreach ($lib in @("WindowsApp.lib", "mincore.lib")) {
+            $libPath = Join-Path $sdkUmX64 $lib
+            if (-not (Test-Path -LiteralPath $libPath)) {
+              throw "Required UWP Windows SDK library not found: $libPath"
+            }
+            Write-Host "Found UWP SDK lib: $libPath"
+          }
+
+          if ($env:VCToolsInstallDir) {
+            $storeDir = Join-Path $env:VCToolsInstallDir "lib\x64\store"
+            Write-Host "MSVC store lib dir present: $(Test-Path -LiteralPath $storeDir) ($storeDir)"
+          }
+
+      - name: Setup Rust nightly with rust-src for Tier 3 UWP target
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+          if (Test-Path -LiteralPath $cargoBin) {
+            $env:PATH = "$cargoBin;$env:PATH"
+            Add-Content -Path $env:GITHUB_PATH -Value $cargoBin
+          }
+
+          # x86_64-uwp-windows-msvc is a Tier 3 rustc target (no prebuilt rust-std via rustup target add);
+          # build_appx.ps1 compiles std and panic_abort from `rust-src` via `-Z build-std=std,panic_abort`.
+          rustup toolchain install nightly --profile minimal --component rust-src
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install nightly failed (exit $LASTEXITCODE)" }
+          rustup default nightly
+          if ($LASTEXITCODE -ne 0) { throw "rustup default nightly failed (exit $LASTEXITCODE)" }
+
+          rustc +nightly --version
+          cargo +nightly --version
+          rustup component list --toolchain nightly --installed
+
+          $targets = rustc +nightly --print target-list
+          if ($targets -notcontains "x86_64-uwp-windows-msvc") {
+            throw "rustc +nightly does not support target x86_64-uwp-windows-msvc"
+          }
+          Write-Host "Verified Tier 3 target x86_64-uwp-windows-msvc with rust-src."
+
+      - name: Cache Cargo registry and git db
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-xbox-uwp-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-xbox-uwp-cargo-
+
+      - name: Build horizon-client.exe (x86_64-uwp-windows-msvc)
+        env:
+          BUILD_PROFILE: ${{ inputs.profile || 'xbox-release' }}
+          HORIZON_GAME_BUILD_ID: horizon-uwp-dev
+          CARGO_INCREMENTAL: "0"
+          RUSTFLAGS: "-C target-cpu=znver2"
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          $allowedProfiles = @("xbox-release", "release")
+          if ($allowedProfiles -notcontains $env:BUILD_PROFILE) {
+            throw "Unsupported profile: $($env:BUILD_PROFILE)"
+          }
+
+          $target = "x86_64-uwp-windows-msvc"
+          Write-Host "Building horizon-client (package=horizon-game, profile=$($env:BUILD_PROFILE), target=$target, RUSTFLAGS=$($env:RUSTFLAGS))..."
+          & cargo +nightly build `
+            --manifest-path Cargo.toml `
+            -Z build-std=std,panic_abort `
+            --target $target `
+            -p horizon-game `
+            --no-default-features `
+            --features "audio,controllers,system-allocator" `
+            --profile $env:BUILD_PROFILE `
+            -j 2
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo +nightly build failed with exit code $LASTEXITCODE"
+          }
+
+          $exePath = Join-Path "target" "$target\$($env:BUILD_PROFILE)\horizon-client.exe"
+          if (-not (Test-Path -LiteralPath $exePath)) {
+            throw "Built executable not found: $exePath"
+          }
+          $item = Get-Item -LiteralPath $exePath
+          Write-Host "Built $exePath ($($item.Length) bytes / $([math]::Round($item.Length / 1MB, 2)) MiB)"
+
+      - name: Verify AppContainer header, forbidden desktop DLLs, and SHA-256
+        env:
+          BUILD_PROFILE: ${{ inputs.profile || 'xbox-release' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          $target = "x86_64-uwp-windows-msvc"
+          $exePath = Join-Path "target" "$target\$($env:BUILD_PROFILE)\horizon-client.exe"
+          if (-not (Test-Path -LiteralPath $exePath)) {
+            throw "Executable not found for verification: $exePath"
+          }
+
+          $artifactDir = Join-Path $env:RUNNER_TEMP "xbox-uwp-artifacts"
+          if (Test-Path -LiteralPath $artifactDir) {
+            Remove-Item -LiteralPath $artifactDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $artifactDir -Force | Out-Null
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          $headers = (& dumpbin /HEADERS $exePath 2>&1) | Out-String
+          $headersExit = $LASTEXITCODE
+          $dependents = (& dumpbin /DEPENDENTS $exePath 2>&1) | Out-String
+          $dependentsExit = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+
+          if ($headersExit -ne 0) {
+            Write-Host $headers
+            throw "dumpbin /HEADERS failed with exit code $headersExit"
+          }
+          if ($dependentsExit -ne 0) {
+            Write-Host $dependents
+            throw "dumpbin /DEPENDENTS failed with exit code $dependentsExit"
+          }
+
+          $reportPath = Join-Path $artifactDir "dumpbin-report.txt"
+          @(
+            "=== dumpbin /HEADERS ===",
+            $headers.TrimEnd(),
+            "",
+            "=== dumpbin /DEPENDENTS ===",
+            $dependents.TrimEnd()
+          ) | Set-Content -LiteralPath $reportPath -Encoding UTF8
+
+          Write-Host "=== dumpbin /DEPENDENTS ==="
+          Write-Host $dependents
+
+          # 1. Verify App Container PE characteristic
+          if ($headers -notmatch "(?i)\bApp Container\b") {
+            Write-Error "VERIFICATION FAILED: 'App Container' characteristic was NOT found in dumpbin /HEADERS output."
+            exit 1
+          }
+          Write-Host "PASS: 'App Container' present in PE headers."
+
+          # 2. Verify zero forbidden desktop DLLs in import table
+          $forbiddenDlls = @(
+            "user32.dll",
+            "gdi32.dll",
+            "shell32.dll",
+            "winhttp.dll",
+            "crypt32.dll",
+            "secur32.dll"
+          )
+          $depLines = $dependents -split "`r?`n"
+          $violations = @()
+          foreach ($dll in $forbiddenDlls) {
+            $pattern = "(?i)^\s*$([regex]::Escape($dll))\s*$"
+            if ($depLines | Where-Object { $_ -match $pattern }) {
+              $violations += $dll
+            }
+          }
+          if ($violations.Count -gt 0) {
+            Write-Error "VERIFICATION FAILED: Forbidden desktop DLL(s) detected in horizon-client.exe imports: $($violations -join ', ')"
+            exit 1
+          }
+          Write-Host "PASS: Zero forbidden desktop DLLs ($($forbiddenDlls -join ', ')) in imports."
+
+          # 3. Compute SHA-256 and size, stage clean artifact set
+          $exeItem = Get-Item -LiteralPath $exePath
+          $sha256 = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sizeBytes = $exeItem.Length
+          $sizeMiB = [math]::Round($sizeBytes / 1MB, 2)
+
+          $sumsPath = Join-Path $artifactDir "SHA256SUMS.txt"
+          @(
+            "$sha256  horizon-client.exe",
+            "# Size: $sizeBytes bytes ($sizeMiB MiB)",
+            "# Target: $target",
+            "# Profile: $($env:BUILD_PROFILE)"
+          ) | Set-Content -LiteralPath $sumsPath -Encoding UTF8
+
+          Copy-Item -LiteralPath $exePath -Destination (Join-Path $artifactDir "horizon-client.exe") -Force
+
+          Write-Host "=== SHA256SUMS.txt ==="
+          Get-Content -LiteralPath $sumsPath
+          Write-Host "=== Staged artifacts ==="
+          Get-ChildItem -LiteralPath $artifactDir | Format-Table Name, Length -AutoSize
+
+      - name: Upload verified Xbox UWP artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-xbox-uwp-${{ inputs.profile || 'xbox-release' }}
+          path: |
+            ${{ runner.temp }}/xbox-uwp-artifacts/horizon-client.exe
+            ${{ runner.temp }}/xbox-uwp-artifacts/dumpbin-report.txt
+            ${{ runner.temp }}/xbox-uwp-artifacts/SHA256SUMS.txt
+          retention-days: 14
+          if-no-files-found: error

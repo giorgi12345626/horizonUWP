@@ -366,12 +366,12 @@ impl Game<'_> {
         #[cfg(target_abi = "uwp")]
         if origin == input_trace::InputOrigin::User
             && !self.pad_synthetic_input()
-            && matches!(
-                &event,
-                WindowEvent::CursorMoved { .. }
-                    | WindowEvent::MouseInput { .. }
-                    | WindowEvent::MouseWheel { .. }
-            )
+            && match &event {
+                WindowEvent::CursorMoved { .. } => !self.captured,
+                WindowEvent::MouseInput { .. } => true,
+                WindowEvent::MouseWheel { .. } => !self.pad_right_stick_active(),
+                _ => false,
+            }
         {
             self.uwp_mouse_seen = true;
         }
@@ -773,6 +773,12 @@ impl ApplicationHandler for Game<'_> {
             }
             // A replay's first-person view belongs to the recording, not to the mouse.
             if self.replay.playing() {
+                return;
+            }
+            // On Xbox UWP, ignore 1-2 count USB mouse sensor micro-jitter while
+            // the controller owns input so it never interrupts right-stick turning.
+            #[cfg(target_abi = "uwp")]
+            if self.pad.in_use && x.hypot(y) < 3.0 {
                 return;
             }
             if x != 0.0 || y != 0.0 {

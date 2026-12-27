@@ -85,6 +85,8 @@ pub struct Window {
     focused: Arc<AtomicBool>,
     redraw: Arc<AtomicBool>,
     cursor_visible: Arc<AtomicBool>,
+    cursor_grabbed: Arc<AtomicBool>,
+    last_cursor_phys: Arc<Mutex<Option<(f64, f64)>>>,
     cursor_type: Mutex<CoreCursorType>,
 }
 
@@ -122,6 +124,7 @@ impl Window {
             let _ = core_window.SetPointerCursor(&cursor);
         }
         el.cursor_visible.store(true, Ordering::Relaxed);
+        el.cursor_grabbed.store(false, Ordering::Relaxed);
         el.redraw_requested.store(true, Ordering::Relaxed);
         Ok(Self {
             core_window,
@@ -130,6 +133,8 @@ impl Window {
             focused: el.focused.clone(),
             redraw: el.redraw_requested.clone(),
             cursor_visible: el.cursor_visible.clone(),
+            cursor_grabbed: el.cursor_grabbed.clone(),
+            last_cursor_phys: el.last_cursor_phys.clone(),
             cursor_type: Mutex::new(CoreCursorType::Arrow),
         })
     }
@@ -326,6 +331,9 @@ impl Window {
     pub fn set_cursor_position(&self, position: Position) -> Result<(), error::ExternalError> {
         let scale = current_scale();
         let phys = position.to_physical::<f64>(scale);
+        if let Ok(mut last) = self.last_cursor_phys.lock() {
+            *last = Some((phys.x, phys.y));
+        }
         if let Ok(bounds) = self.core_window.Bounds() {
             let pt = Point {
                 X: bounds.X + (phys.x / scale) as f32,
@@ -337,7 +345,9 @@ impl Window {
     }
 
     #[inline]
-    pub fn set_cursor_grab(&self, _mode: window::CursorGrabMode) -> Result<(), error::ExternalError> {
+    pub fn set_cursor_grab(&self, mode: window::CursorGrabMode) -> Result<(), error::ExternalError> {
+        self.cursor_grabbed
+            .store(mode != window::CursorGrabMode::None, Ordering::Relaxed);
         Ok(())
     }
 

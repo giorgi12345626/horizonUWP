@@ -111,6 +111,10 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "time
 # (dxcompiler.dll beside the game, gfx/dx12_compiler.rs).
 wgpu = { version = "31.0.1", default-features = false, features = ["dx12"] }
 
+[target.'cfg(target_abi = "uwp")'.dependencies]
+# Direct synchronous Windows.Gaming.Input gamepad polling on Xbox UWP.
+windows = { version = "0.62", features = ["Gaming_Input", "Foundation_Collections"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # Splitscreen: a window filling a monitor goes over its menu bar (game/runtime/split/windows.rs
 # `above_menu_bar`); all already in the tree through winit and wgpu.

@@ -416,6 +416,27 @@ impl Game<'_> {
         {
             return true;
         }
+        #[cfg(target_abi = "uwp")]
+        if let WindowEvent::CursorMoved { position, .. } = event {
+            // While captured in 3D gameplay, camera look uses DeviceEvent::MouseMotion;
+            // stray CoreWindow PointerMoved events must not steal gamepad control.
+            if self.captured && !self.pad_in_menu() {
+                self.pad.menu.real_pointer = Some(*position);
+                return false;
+            }
+            // In menus while the gamepad owns input, ignore sub-2px pointer jitter.
+            if self.pad.in_use
+                && let Some(prev) = self.pad.menu.real_pointer
+                && (position.x - prev.x).hypot(position.y - prev.y) < 2.0
+            {
+                return true;
+            }
+        }
+        #[cfg(target_abi = "uwp")]
+        if matches!(event, WindowEvent::MouseWheel { .. }) && self.pad_right_stick_active() {
+            // Xbox UWP pointer/app mode may synthesize MouseWheel events from the right stick.
+            return false;
+        }
         let takeover = match event {
             // Not while the pad holds the radial menu open: as for raw mouse motion in play
             // (`device_event`), a cursor that moved is a bumped mouse.

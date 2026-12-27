@@ -27,6 +27,7 @@ use grips::Grips;
 const LAST_STOP: Duration = Duration::from_millis(200);
 
 /// How long a connected pad may stay silent before its fallback twin takes over.
+#[cfg_attr(target_abi = "uwp", allow(dead_code))]
 const SILENCE: Duration = Duration::from_secs(2);
 
 /// The controllers gilrs sees and the pads' own outputs.
@@ -89,6 +90,15 @@ pub(super) struct Devices {
     gc_playing: bool,
     /// The registered fallback pad backend (the platform's GameController reader).
     fallback: Option<&'static dyn gamepad::fallback::FallbackBackend>,
+    /// Active controller slot index for direct per-frame Windows.Gaming.Input reads on UWP.
+    #[cfg(target_abi = "uwp")]
+    uwp_active_idx: usize,
+    /// Number of connected WGI gamepads seen on the previous UWP poll.
+    #[cfg(target_abi = "uwp")]
+    uwp_connected: usize,
+    /// Whether the first UWP WGI controller input has been logged.
+    #[cfg(target_abi = "uwp")]
+    uwp_heard: bool,
 }
 
 /// `pad status`'s line for a controller. `uuid` is the id an SDL mapping row starts with, so a
@@ -217,11 +227,31 @@ impl Devices {
                 .map(|(id, p)| controller_status(id, &p, self.active))
                 .collect(),
             (None, Some(routed)) => routed.clone(),
-            (None, None) => Vec::new(),
+            (None, None) => {
+                #[cfg(target_abi = "uwp")]
+                {
+                    (0..self.uwp_connected)
+                        .map(|i| {
+                            json!({
+                                "name": "Xbox Controller",
+                                "vendor": xbox::MICROSOFT,
+                                "product": 0x0b12u16,
+                                "mapping_source": "wgi",
+                                "uuid": "",
+                                "active": i == self.uwp_active_idx,
+                            })
+                        })
+                        .collect()
+                }
+                #[cfg(not(target_abi = "uwp"))]
+                {
+                    Vec::new()
+                }
+            }
         };
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut status = json!({
-            "backend": self.gilrs.is_some() || self.routed.is_some(),
+            "backend": self.gilrs.is_some() || self.routed.is_some() || cfg!(target_abi = "uwp"),
             "controllers": pads,
             "dualsense_output": self.output.as_ref().and_then(|o| o.open()).map(|t| format!("{t:?}")),
             "pad_output": self.xbox_output.as_ref().and_then(|o| o.open()).map(|t| format!("{t:?}")),
@@ -463,14 +493,27 @@ impl Pads {
             return;
         }
         self.devices.started = true;
-        self.devices.gilrs = open_reader();
         self.devices.opened = Some(Instant::now());
-        // The platform's fallback backend, resolved once when the reader opens.
-        self.devices.fallback = gamepad::fallback::backend();
-        if let Some(gilrs) = &self.devices.gilrs {
-            self.devices
-                .known
-                .extend(gilrs.gamepads().map(|(id, _)| id));
+        #[cfg(target_abi = "uwp")]
+        {
+            let count = windows::Gaming::Input::Gamepad::Gamepads()
+                .ok()
+                .and_then(|list| list.Size().ok())
+                .unwrap_or(0) as usize;
+            self.devices.uwp_connected = count;
+            log::info!("Controller reader started (UWP direct WGI): {count} connected");
+            return;
+        }
+        #[cfg(not(target_abi = "uwp"))]
+        {
+            self.devices.gilrs = open_reader();
+            // The platform's fallback backend, resolved once when the reader opens.
+            self.devices.fallback = gamepad::fallback::backend();
+            if let Some(gilrs) = &self.devices.gilrs {
+                self.devices
+                    .known
+                    .extend(gilrs.gamepads().map(|(id, _)| id));
+            }
         }
     }
 
@@ -502,6 +545,12 @@ impl Pads {
             self.devices.gc_heard.clear();
             self.devices.gc_playing = false;
             self.devices.shown = None;
+            #[cfg(target_abi = "uwp")]
+            {
+                self.devices.uwp_active_idx = 0;
+                self.devices.uwp_connected = 0;
+                self.devices.uwp_heard = false;
+            }
         }
     }
 
@@ -510,9 +559,204 @@ impl Pads {
         self.devices.active
     }
 
+    /// Direct synchronous per-frame read of `Windows.Gaming.Input::Gamepad` on Xbox UWP,
+    /// avoiding gilrs' background diff thread and double-deadzone filtering.
+    #[cfg(target_abi = "uwp")]
+    fn read_uwp_wgi(&mut self) -> PadState {
+        use windows::Gaming::Input::{Gamepad, GamepadButtons};
+
+        self.peaks = [[0.0; 2]; 2];
+        self.seen = gamepad::Seen::default();
+
+        let Ok(list) = Gamepad::Gamepads() else {
+            return PadState::default();
+        };
+        let count = list.Size().unwrap_or(0) as usize;
+        let prev_count = self.devices.uwp_connected;
+        if count > prev_count {
+            for _ in prev_count..count {
+                self.connections
+                    .push(Connection::Connected(GlyphStyle::Xbox));
+            }
+            log::info!("Controller connected (UWP direct WGI): {count} total");
+        } else if count < prev_count {
+            let active_gone = self.devices.uwp_active_idx >= count;
+            for _ in count..prev_count {
+                self.connections.push(Connection::Disconnected {
+                    active: active_gone,
+                });
+            }
+            log::info!("Controller disconnected (UWP direct WGI): {count} total");
+            if active_gone {
+                self.devices.uwp_active_idx = 0;
+                self.seen = gamepad::Seen::broken();
+                self.menu.armed = None;
+                self.radial.cancel();
+                self.menu.stop_craft();
+            }
+        }
+        self.devices.uwp_connected = count;
+
+        if count == 0 {
+            self.device = None;
+            return PadState::default();
+        }
+
+        let read_slot = |idx: usize| -> Option<PadState> {
+            let gp = list.GetAt(idx as u32).ok()?;
+            let r = gp.GetCurrentReading().ok()?;
+            let mut s = PadState::default();
+            let b = r.Buttons;
+            s.set(Button::South, b.contains(GamepadButtons::A));
+            s.set(Button::East, b.contains(GamepadButtons::B));
+            s.set(Button::West, b.contains(GamepadButtons::X));
+            s.set(Button::North, b.contains(GamepadButtons::Y));
+            s.set(Button::LeftBumper, b.contains(GamepadButtons::LeftShoulder));
+            s.set(
+                Button::RightBumper,
+                b.contains(GamepadButtons::RightShoulder),
+            );
+            s.set(Button::Select, b.contains(GamepadButtons::View));
+            s.set(Button::Start, b.contains(GamepadButtons::Menu));
+            s.set(Button::LeftStick, b.contains(GamepadButtons::LeftThumbstick));
+            s.set(
+                Button::RightStick,
+                b.contains(GamepadButtons::RightThumbstick),
+            );
+            s.set(Button::DPadUp, b.contains(GamepadButtons::DPadUp));
+            s.set(Button::DPadDown, b.contains(GamepadButtons::DPadDown));
+            s.set(Button::DPadLeft, b.contains(GamepadButtons::DPadLeft));
+            s.set(Button::DPadRight, b.contains(GamepadButtons::DPadRight));
+            let axis = |v: f64| {
+                if v.is_finite() {
+                    (v as f32).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            };
+            let trig = |v: f64| {
+                if v.is_finite() {
+                    (v as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            };
+            // WGI GamepadReading uses +X right and +Y up, matching PadState directly.
+            s.left = [axis(r.LeftThumbstickX), axis(r.LeftThumbstickY)];
+            s.right = [axis(r.RightThumbstickX), axis(r.RightThumbstickY)];
+            s.triggers = [trig(r.LeftTrigger), trig(r.RightTrigger)];
+            Some(s)
+        };
+
+        let is_touched = |s: &PadState| {
+            s.buttons != 0
+                || s.triggers[0] > 0.35
+                || s.triggers[1] > 0.35
+                || s.left[0].hypot(s.left[1]) > 0.35
+                || s.right[0].hypot(s.right[1]) > 0.35
+        };
+
+        let active_idx = self.devices.uwp_active_idx.min(count - 1);
+        let mut chosen_idx = active_idx;
+        let mut chosen = read_slot(active_idx).unwrap_or_default();
+
+        if !is_touched(&chosen) && count > 1 {
+            for idx in 0..count {
+                if idx == active_idx {
+                    continue;
+                }
+                if let Some(candidate) = read_slot(idx)
+                    && is_touched(&candidate)
+                {
+                    chosen_idx = idx;
+                    chosen = candidate;
+                    break;
+                }
+            }
+        }
+
+        if chosen_idx != self.devices.uwp_active_idx {
+            self.devices.uwp_active_idx = chosen_idx;
+            self.seen = gamepad::Seen::broken();
+            self.menu.drop_held();
+            self.radial.cancel();
+        }
+
+        if !self.devices.uwp_heard && is_touched(&chosen) {
+            self.devices.uwp_heard = true;
+            log::info!(
+                "Controller first input (UWP direct WGI, slot {chosen_idx}): left=({:.2}, {:.2}), right=({:.2}, {:.2}), triggers=({:.2}, {:.2}), buttons=0x{:x}",
+                chosen.left[0],
+                chosen.left[1],
+                chosen.right[0],
+                chosen.right[1],
+                chosen.triggers[0],
+                chosen.triggers[1],
+                chosen.buttons
+            );
+        }
+
+        self.style = GlyphStyle::Xbox;
+        self.device = Some(Device {
+            name: "Xbox Controller".to_owned(),
+            vendor: Some(xbox::MICROSOFT),
+            product: Some(0x0b12),
+        });
+        self.devices.dualsense = false;
+        self.devices.xbox = false;
+        self.devices.dualshock = false;
+
+        keep_peaks(&mut self.peaks, [chosen.left, chosen.right]);
+        self.seen.see(&chosen);
+        chosen
+    }
+
+    /// Check live WGI right-stick deflection directly on UWP (used to suppress
+    /// Xbox pointer-mode synthetic wheel events even before the current frame's poll).
+    #[cfg(target_abi = "uwp")]
+    pub(super) fn uwp_right_stick_deflected(&self, deadzone: f32) -> bool {
+        let Ok(list) = windows::Gaming::Input::Gamepad::Gamepads() else {
+            return false;
+        };
+        let count = list.Size().unwrap_or(0);
+        if count == 0 {
+            return false;
+        }
+        let idx = (self.devices.uwp_active_idx as u32).min(count - 1);
+        let Ok(gp) = list.GetAt(idx) else {
+            return false;
+        };
+        let Ok(r) = gp.GetCurrentReading() else {
+            return false;
+        };
+        let rx = if r.RightThumbstickX.is_finite() {
+            (r.RightThumbstickX as f32).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let ry = if r.RightThumbstickY.is_finite() {
+            (r.RightThumbstickY as f32).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        gamepad::radial([rx, ry], deadzone) != [0.0; 2]
+    }
+
     /// Drain gilrs' events and read the active pad (opening gilrs the first time).
     pub(super) fn read(&mut self) -> PadState {
         self.start();
+        #[cfg(target_abi = "uwp")]
+        {
+            return self.read_uwp_wgi();
+        }
+        #[cfg(not(target_abi = "uwp"))]
+        {
+            self.read_gilrs()
+        }
+    }
+
+    #[cfg(not(target_abi = "uwp"))]
+    fn read_gilrs(&mut self) -> PadState {
         let Some(gilrs) = self.devices.gilrs.as_mut() else {
             return PadState::default();
         };
@@ -775,6 +1019,7 @@ fn touched(event: &gilrs::EventType, pad: &gilrs::Gamepad) -> bool {
 
 /// The glyph family a fallback pad belongs to, from the vendor name it
 /// reports (the backend gives no USB ids).
+#[cfg_attr(target_abi = "uwp", allow(dead_code))]
 fn style_of(name: &str) -> GlyphStyle {
     let name = name.to_ascii_lowercase();
     if name.contains("sony") || name.contains("playstation") {

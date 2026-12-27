@@ -83,6 +83,8 @@ impl<T: 'static> EventLoop<T> {
             closed: Arc::new(AtomicBool::new(false)),
             redraw_requested: Arc::new(AtomicBool::new(true)),
             cursor_visible: Arc::new(AtomicBool::new(true)),
+            cursor_grabbed: Arc::new(AtomicBool::new(false)),
+            last_cursor_phys: Arc::new(Mutex::new(None)),
             window_size: Arc::new(Mutex::new((1920, 1080))),
             pending_events: Arc::new(Mutex::new(VecDeque::new())),
         };
@@ -150,6 +152,8 @@ impl<T: 'static> EventLoop<T> {
                 closed: self.window_target.p.closed.clone(),
                 redraw_requested: self.window_target.p.redraw_requested.clone(),
                 cursor_visible: self.window_target.p.cursor_visible.clone(),
+                cursor_grabbed: self.window_target.p.cursor_grabbed.clone(),
+                last_cursor_phys: self.window_target.p.last_cursor_phys.clone(),
                 window_size: self.window_target.p.window_size.clone(),
                 pending_events: self.window_target.p.pending_events.clone(),
             },
@@ -275,6 +279,8 @@ pub struct ActiveEventLoop {
     pub(crate) closed: Arc<AtomicBool>,
     pub(crate) redraw_requested: Arc<AtomicBool>,
     pub(crate) cursor_visible: Arc<AtomicBool>,
+    pub(crate) cursor_grabbed: Arc<AtomicBool>,
+    pub(crate) last_cursor_phys: Arc<Mutex<Option<(f64, f64)>>>,
     pub(crate) window_size: Arc<Mutex<(u32, u32)>>,
     pub(crate) pending_events: Arc<Mutex<VecDeque<PendingEvent>>>,
 }
@@ -397,7 +403,16 @@ impl IFrameworkView_Impl for WinitView_Impl {
         let Some(win) = window.as_ref() else {
             return Ok(());
         };
-        let (focused, visible, closed, cursor_visible, window_size, pending) = {
+        let (
+            focused,
+            visible,
+            closed,
+            cursor_visible,
+            cursor_grabbed,
+            last_cursor_phys,
+            window_size,
+            pending,
+        ) = {
             let mut guard = self.state.borrow_mut();
             let state = guard.as_mut().expect("winit UWP RunState missing in SetWindow");
             *state.active_el.p.core_window.borrow_mut() = Some(win.clone());
@@ -406,6 +421,8 @@ impl IFrameworkView_Impl for WinitView_Impl {
                 state.active_el.p.visible.clone(),
                 state.active_el.p.closed.clone(),
                 state.active_el.p.cursor_visible.clone(),
+                state.active_el.p.cursor_grabbed.clone(),
+                state.active_el.p.last_cursor_phys.clone(),
                 state.active_el.p.window_size.clone(),
                 state.active_el.p.pending_events.clone(),
             )
@@ -622,8 +639,16 @@ impl IFrameworkView_Impl for WinitView_Impl {
         }
         {
             let pending = pending.clone();
+            let cursor_grabbed = cursor_grabbed.clone();
+            let last_cursor_phys = last_cursor_phys.clone();
             win.PointerMoved(&TypedEventHandler::<CoreWindow, PointerEventArgs>::new(
                 move |_, args| {
+                    // While the pointer is grabbed for 3D look, camera input comes strictly
+                    // from MouseDevice::MouseMoved (DeviceEvent::MouseMotion); ignore
+                    // CoreWindow PointerMoved echoes (including SetPointerPosition warps).
+                    if cursor_grabbed.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
                     if let Some(a) = args.as_ref() {
                         if let Ok(pt) = a.CurrentPoint() {
                             let dev_type = pt
@@ -637,6 +662,15 @@ impl IFrameworkView_Impl for WinitView_Impl {
                                 let scale = super::window::current_scale();
                                 let phys_x = pos.X as f64 * scale;
                                 let phys_y = pos.Y as f64 * scale;
+                                if let Ok(mut last) = last_cursor_phys.lock() {
+                                    if let Some((lx, ly)) = *last {
+                                        if (phys_x - lx).abs() < 0.25 && (phys_y - ly).abs() < 0.25
+                                        {
+                                            return Ok(());
+                                        }
+                                    }
+                                    *last = Some((phys_x, phys_y));
+                                }
                                 if !LOGGED_POINTER_MOVED.load(Ordering::Relaxed)
                                     && !LOGGED_POINTER_MOVED.swap(true, Ordering::Relaxed)
                                 {
@@ -665,6 +699,8 @@ impl IFrameworkView_Impl for WinitView_Impl {
         {
             let pending = pending.clone();
             let cursor_visible = cursor_visible.clone();
+            let cursor_grabbed = cursor_grabbed.clone();
+            let last_cursor_phys = last_cursor_phys.clone();
             win.PointerPressed(&TypedEventHandler::<CoreWindow, PointerEventArgs>::new(
                 move |_, args| {
                     let pt = args.as_ref().and_then(|a| a.CurrentPoint().ok());
@@ -705,15 +741,19 @@ impl IFrameworkView_Impl for WinitView_Impl {
                         );
                     }
                     if let Ok(mut q) = pending.lock() {
-                        if cursor_visible.load(Ordering::Relaxed) {
+                        if cursor_visible.load(Ordering::Relaxed)
+                            && !cursor_grabbed.load(Ordering::Relaxed)
+                        {
                             if let Some(pos) = pos {
                                 let scale = super::window::current_scale();
+                                let phys_x = pos.X as f64 * scale;
+                                let phys_y = pos.Y as f64 * scale;
+                                if let Ok(mut last) = last_cursor_phys.lock() {
+                                    *last = Some((phys_x, phys_y));
+                                }
                                 q.push_back(PendingEvent::Window(WindowEvent::CursorMoved {
                                     device_id: crate::event::DeviceId(DeviceId),
-                                    position: PhysicalPosition::new(
-                                        pos.X as f64 * scale,
-                                        pos.Y as f64 * scale,
-                                    ),
+                                    position: PhysicalPosition::new(phys_x, phys_y),
                                 }));
                             }
                         }
@@ -780,8 +820,14 @@ impl IFrameworkView_Impl for WinitView_Impl {
                                 .PointerDevice()
                                 .and_then(|d| d.PointerDeviceType())
                                 .ok();
+                            if dev_type == Some(PointerDeviceType::Touch) {
+                                return Ok(());
+                            }
                             if let Ok(props) = pt.Properties() {
                                 if let Ok(delta) = props.MouseWheelDelta() {
+                                    if delta == 0 {
+                                        return Ok(());
+                                    }
                                     let lines = delta as f32 / 120.0;
                                     let horiz = props.IsHorizontalMouseWheel().unwrap_or(false);
                                     if !LOGGED_POINTER_WHEEL.load(Ordering::Relaxed)

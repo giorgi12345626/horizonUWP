@@ -684,6 +684,32 @@ impl Game<'_> {
         if self.pad.in_use {
             self.pad.in_use = false;
             self.pad_cancel_inputs(event_loop);
+            // On Xbox UWP, stray pointer/mouse events during 3D gameplay must not
+            // permanently latch `blocked_sticks` and freeze an actively held stick.
+            #[cfg(target_abi = "uwp")]
+            if !self.pad_in_menu() {
+                self.pad.blocked_sticks = [false; 2];
+            }
+        }
+    }
+
+    /// Whether the controller's right stick is actively deflected past `look_deadzone`.
+    #[cfg(target_abi = "uwp")]
+    pub(in crate::game) fn pad_right_stick_active(&self) -> bool {
+        if !self.settings.controller.enabled || !self.pad_focused() {
+            return false;
+        }
+        let dz = self.settings.controller.look_deadzone;
+        if gamepad::radial(self.pad.state.right, dz) != [0.0; 2] {
+            return true;
+        }
+        #[cfg(feature = "controllers")]
+        {
+            self.pad.uwp_right_stick_deflected(dz)
+        }
+        #[cfg(not(feature = "controllers"))]
+        {
+            false
         }
     }
 

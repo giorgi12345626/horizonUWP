@@ -10735,6 +10735,12 @@ impl Game<'_> {
                     }
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
+                    #[cfg(target_abi = "uwp")]
+                    if !self.pad_synthetic_input() && self.pad_right_stick_active() {
+                        // Xbox UWP pointer/app mode may translate right-stick movement into
+                        // PointerWheelChanged; do not scroll hotbar/UI while aiming with RS.
+                        return Ok(());
+                    }
                     let (raw_x, raw_y) = match delta {
                         MouseScrollDelta::LineDelta(x, y) => (f64::from(x), f64::from(y)),
                         MouseScrollDelta::PixelDelta(p) => (p.x / 30.0, p.y / 30.0),

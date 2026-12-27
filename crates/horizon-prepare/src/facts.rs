@@ -82,7 +82,11 @@ fn classify(relative: &str) -> Option<Kind> {
     let name = relative.rsplit('/').next().unwrap_or(relative);
     if matches!(
         relative,
-        MANIFEST | "horizon-prepare.json" | ".horizon-prepare.lock" | "horizon-sprites.cache"
+        MANIFEST
+            | "horizon-prepare.json"
+            | ".horizon-prepare.lock"
+            | "horizon-sprites.cache"
+            | ".last-used"
     ) || relative == "horizon-data.bin"
         || relative.starts_with("horizon-data.bin.")
         || relative.ends_with(".log")
@@ -412,11 +416,59 @@ fn read_facts(path: &Path) -> Result<Facts, String> {
     })
 }
 
-/// Every table in `facts` is the one its index hashed.
-fn verify(archive: &mut crate::Jar, facts: &Facts) -> Result<(), String> {
-    for (name, hash) in &facts.files {
-        let data = crate::zip_bytes(archive, name)?;
-        if crate::sha256_hex(&data) != *hash {
+/// Summary returned by [`validate_archive`] after verifying an archive's index and every table's
+/// SHA-256 via streaming reads.
+#[derive(Clone, Debug)]
+pub struct FactsSummary {
+    pub minecraft: String,
+    pub table_count: usize,
+    pub client_sha256: Option<String>,
+}
+
+/// Validates a `horizon-facts-<version>.zip` archive (ZIP integrity, `horizon-facts.json`,
+/// matching `SCHEMA` and `OUTPUT_VERSION`, required tables, and every table's SHA-256) using a
+/// bounded streaming buffer so large tables never spike memory.
+pub fn validate_archive(path: &Path) -> Result<FactsSummary, String> {
+    let facts = read_facts(path)?;
+    let mut archive = crate::open_zip(path)?;
+    verify_streaming(&mut archive, &facts, None)?;
+    Ok(FactsSummary {
+        minecraft: facts.minecraft,
+        table_count: facts.files.len(),
+        client_sha256: facts
+            .manifest
+            .get("client_sha256")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    })
+}
+
+/// Every table in `facts` is the one its index hashed, checked with a 64 KB streaming buffer.
+fn verify_streaming(
+    archive: &mut crate::Jar,
+    facts: &Facts,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    use sha2::Digest;
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+
+    let mut buf = [0u8; 64 * 1024];
+    for (name, expected_hash) in &facts.files {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("Cancelled".into());
+        }
+        let mut entry = archive.by_name(name).map_err(|e| format!("{name}: {e}"))?;
+        let mut hasher = sha2::Sha256::new();
+        loop {
+            let n = entry.read(&mut buf).map_err(|e| format!("{name}: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let actual = crate::hex(&hasher.finalize());
+        if actual != *expected_hash {
             return Err(format!("{name} is not the table the facts index names"));
         }
     }
@@ -445,11 +497,71 @@ pub fn assemble(
     log: Log,
     progress: Progress,
 ) -> Result<PathBuf, String> {
+    assemble_impl(sources, out, false, false, None, log, progress, None)
+}
+
+/// Full configurable assembly without Java: supports streaming table extraction, optional strict
+/// asset-store verification, importing all sounds (~380 MB), cooperative cancellation, and smooth
+/// progress updates across every stage.
+pub fn assemble_with_options(
+    sources: &Sources,
+    out: &Path,
+    include_sounds: bool,
+    strict_assets: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    log: Log,
+    progress: &(dyn Fn(f32) + Sync),
+) -> Result<PathBuf, String> {
+    let progress_mutex = std::sync::Mutex::new(());
+    let on_extract = |done: usize, total: usize| {
+        if total > 0 && progress_mutex.try_lock().is_ok() {
+            progress(0.12 + 0.30 * (done as f32 / total as f32));
+        }
+    };
+    assemble_impl(
+        sources,
+        out,
+        include_sounds,
+        strict_assets,
+        cancel,
+        log,
+        progress,
+        Some(&on_extract),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_impl(
+    sources: &Sources,
+    out: &Path,
+    include_sounds: bool,
+    strict_assets: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    log: Log,
+    progress: Progress,
+    on_extract: Option<&(dyn Fn(usize, usize) + Sync)>,
+) -> Result<PathBuf, String> {
+    use std::sync::atomic::Ordering;
+
+    let check_cancel = || -> Result<(), String> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            Err("Cancelled".into())
+        } else {
+            Ok(())
+        }
+    };
+
     progress(0.0);
+    check_cancel()?;
+    log("Verifying facts archive...");
     let facts = read_facts(sources.facts)?;
     let mut archive = crate::open_zip(sources.facts)?;
     // Nothing is written from a damaged or foreign archive.
-    verify(&mut archive, &facts)?;
+    verify_streaming(&mut archive, &facts, cancel)?;
+    progress(0.08);
+    check_cancel()?;
+
+    log("Verifying client.jar...");
     let client_sha256 = crate::digest(sources.client_jar, "sha256")?;
     if let Some(pinned) = facts.manifest.get("client_sha256").and_then(Value::as_str) {
         if pinned != client_sha256 {
@@ -459,6 +571,9 @@ pub fn assemble(
             ));
         }
     }
+    progress(0.12);
+    check_cancel()?;
+
     let index = fs::read(sources.asset_index)
         .map_err(|e| format!("{}: {e}", sources.asset_index.display()))?;
     let store = match sources.assets_dir {
@@ -481,16 +596,27 @@ pub fn assemble(
     // Not current once this replaces anything: --check must not accept a half-replaced output.
     crate::check::remove_stamp(out)?;
     let mut assets = crate::sounds::assets_from_index(&store, out, &index)?;
-    log("Copying the client's assets and data");
-    crate::extract_client_resources(sources.client_jar, out, Some(&mut assets))?;
+    log("Extracting client.jar assets and data...");
+    crate::extract_client_resources_with_progress(
+        sources.client_jar,
+        out,
+        Some(&mut assets),
+        cancel,
+        on_extract,
+    )?;
+    progress(0.42);
+    check_cancel()?;
+
     // The jar's exported registry text, as preparation writes it: assembly has the client jar,
     // which holds both sides' data pack.
+    log("Writing tags and worldgen bundles...");
     let mut client = crate::open_zip(sources.client_jar)?;
     for (name, folder) in [
         ("block-tags.json", "data/minecraft/tags/block/"),
         ("damage-tags.json", "data/minecraft/tags/damage_type/"),
         ("damage-types.json", "data/minecraft/damage_type/"),
     ] {
+        check_cancel()?;
         crate::write_json(
             &out.join(name),
             &crate::json_resources(&mut client, folder)?,
@@ -503,18 +629,35 @@ pub fn assemble(
         &out.join("worldgen"),
         log,
     )?;
-    crate::sounds::optional_imports(Ok(&mut assets), log);
-    crate::write_if_changed(&out.join("asset-index.json"), &index)?;
-    progress(0.5);
+    progress(0.52);
+    check_cancel()?;
 
-    // The tables last: a table replaces a same-named file from the jar.
-    for (name, _) in &facts.files {
+    if strict_assets || include_sounds {
+        log(if include_sounds {
+            "Importing panorama, Unifont, languages, packs, and sounds..."
+        } else {
+            "Importing panorama, Unifont, languages, and packs..."
+        });
+        crate::sounds::copy_for_assemble(&mut assets, include_sounds, cancel, log, &|done, total| {
+            if total > 0 {
+                progress(0.52 + 0.33 * (done as f32 / total as f32));
+            }
+        })?;
+    } else {
+        crate::sounds::optional_imports(Ok(&mut assets), log);
+    }
+    crate::write_if_changed(&out.join("asset-index.json"), &index)?;
+    progress(0.85);
+    check_cancel()?;
+
+    // The tables last: a table replaces a same-named file from the jar (streamed to disk).
+    log("Unpacking computed Horizon tables...");
+    let total_tables = facts.files.len().max(1);
+    for (i, (name, _)) in facts.files.iter().enumerate() {
+        check_cancel()?;
         let path = out.join(name);
-        let data = crate::zip_bytes(&mut archive, name)?;
-        if let Some(parent) = path.parent() {
-            crate::mkdir(parent)?;
-        }
-        crate::write(&path, &data)?;
+        crate::extract_zip_streaming(&mut archive, name, &path)?;
+        progress(0.85 + 0.14 * ((i + 1) as f32 / total_tables as f32));
     }
     crate::write_json(&out.join(MANIFEST), &facts.manifest)?;
     crate::check::write_stamp(out)?;

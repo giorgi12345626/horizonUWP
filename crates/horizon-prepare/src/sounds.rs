@@ -420,6 +420,115 @@ fn copy_indexed(
     Ok(assets.target.clone())
 }
 
+/// Strict, cancelable asset import for `facts::assemble_with_options` (used on Xbox UWP):
+/// imports panorama, Unifont, built-in packs, languages, and (optionally) all sounds while
+/// committing large sets file-by-file to avoid doubling disk space and reporting progress.
+pub(crate) fn copy_for_assemble(
+    assets: &mut Assets,
+    include_sounds: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    log: Log,
+    on_progress: &dyn Fn(usize, usize),
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+
+    let mut groups: Vec<(fn(&str) -> bool, &str, &[&str], bool)> = vec![
+        (is_panorama, "Panorama", &PANORAMA, true),
+        (is_font, "Font", &UNIFONT, true),
+        (is_built_in_pack, "Built-in pack", &BUILT_IN_PACKS, true),
+        (is_language, "Language", &LANGUAGES, false),
+    ];
+    if include_sounds {
+        groups.push((is_sound, "Sound", &["minecraft/sounds.json"], false));
+    }
+
+    let mut resolved: Vec<(&str, bool, Vec<(String, String, u64)>)> = Vec::with_capacity(groups.len());
+    let mut grand_total = 0usize;
+    for (wanted_asset, label, required, atomic_group) in groups {
+        let mut wanted: Vec<(String, String, u64)> = Vec::new();
+        let mut positions = HashMap::new();
+        for (name, info) in assets.objects.iter().filter(|(name, _)| wanted_asset(name)) {
+            let hash = info
+                .get("hash")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{name} has no hash in the asset index"))?
+                .to_string();
+            let size = info
+                .get("size")
+                .and_then(Value::as_i64)
+                .and_then(|s| u64::try_from(s).ok())
+                .ok_or_else(|| format!("{name} has no size in the asset index"))?;
+            if let Some(&position) = positions.get(name.as_str()) {
+                wanted[position] = (name.clone(), hash, size);
+            } else {
+                positions.insert(name.as_str(), wanted.len());
+                wanted.push((name.clone(), hash, size));
+            }
+        }
+        for req in required {
+            if !wanted.iter().any(|(n, _, _)| n == req) {
+                return Err(format!("{req} is missing from the asset index"));
+            }
+        }
+        grand_total += wanted.len();
+        resolved.push((label, atomic_group, wanted));
+    }
+
+    let mut grand_done = 0usize;
+    for (label, atomic_group, wanted) in resolved {
+        let mut total_bytes: u64 = 0;
+        let mut deferred = if atomic_group {
+            Vec::with_capacity(wanted.len())
+        } else {
+            Vec::new()
+        };
+        for (name, hash, size) in &wanted {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err("Cancelled".into());
+            }
+            let relative = artifacts::safe_relative(name)
+                .ok_or_else(|| format!("Unsafe asset name {name:?} in the asset index"))?;
+            let source = object_path(&assets.store, hash)?;
+            let destination = assets.target.join("assets").join(relative);
+            let import = crate::files::Import::stage(
+                &source,
+                &destination,
+                hash,
+                "sha1",
+                assets.verified.contains(&destination),
+            )
+            .map_err(|error| {
+                if !source.is_file() {
+                    format!("Missing asset object {} ({name})", source.display())
+                } else {
+                    error
+                }
+            })?;
+            if atomic_group {
+                deferred.push((import, destination));
+            } else {
+                import.commit()?;
+                assets.verified.insert(destination);
+            }
+            total_bytes += *size;
+            grand_done += 1;
+            if grand_done == grand_total || grand_done % 32 == 0 {
+                on_progress(grand_done, grand_total);
+            }
+        }
+        for (import, destination) in deferred {
+            import.commit()?;
+            assets.verified.insert(destination);
+        }
+        log(&format!(
+            "{label} assets ready: {} files, {:.1} MB",
+            wanted.len(),
+            total_bytes as f64 / 1e6
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

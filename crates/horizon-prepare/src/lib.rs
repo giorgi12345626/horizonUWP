@@ -167,12 +167,13 @@ fn mkdir(path: &Path) -> Result<(), String> {
 /// The lock file each preparation holds in the folders it writes (`LOCK`).
 pub const LOCK: &str = ".horizon-prepare.lock";
 
-pub(crate) struct PreparationLock(fs::File);
+pub(crate) struct PreparationLock(#[allow(dead_code)] fs::File);
 
 impl Drop for PreparationLock {
     fn drop(&mut self) {
         // Closing one descriptor does not release a Unix lock while a forked child
         // still holds another reference. End the preparation's lock explicitly.
+        #[cfg(not(target_abi = "uwp"))]
         let _ = self.0.unlock();
     }
 }
@@ -190,6 +191,7 @@ pub(crate) fn hold_lock(dir: &Path, log: Log) -> Result<PreparationLock, String>
         .write(true)
         .open(&path)
         .map_err(error)?;
+    #[cfg(not(target_abi = "uwp"))]
     match file.try_lock() {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => {
@@ -201,6 +203,8 @@ pub(crate) fn hold_lock(dir: &Path, log: Log) -> Result<PreparationLock, String>
         }
         Err(fs::TryLockError::Error(e)) => return Err(error(e)),
     }
+    #[cfg(target_abi = "uwp")]
+    let _ = log;
     Ok(PreparationLock(file))
 }
 
@@ -208,7 +212,16 @@ pub(crate) fn hold_lock(dir: &Path, log: Log) -> Result<PreparationLock, String>
 fn same_dir(a: &Path, b: &Path) -> Result<bool, String> {
     let real = |dir: &Path| {
         mkdir(dir)?;
-        fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))
+        #[cfg(target_abi = "uwp")]
+        {
+            std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))
+        }
+        #[cfg(not(target_abi = "uwp"))]
+        {
+            fs::canonicalize(dir)
+                .or_else(|_| std::path::absolute(dir))
+                .map_err(|e| format!("{}: {e}", dir.display()))
+        }
     };
     Ok(real(a)? == real(b)?)
 }
@@ -1350,8 +1363,20 @@ fn steps(
 fn extract_client_resources(
     jar: &Path,
     root: &Path,
-    mut indexed: Option<&mut sounds::Assets>,
+    indexed: Option<&mut sounds::Assets>,
 ) -> Result<(Value, usize), String> {
+    extract_client_resources_with_progress(jar, root, indexed, None, None)
+}
+
+pub(crate) fn extract_client_resources_with_progress(
+    jar: &Path,
+    root: &Path,
+    mut indexed: Option<&mut sounds::Assets>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_progress: Option<&(dyn Fn(usize, usize) + Sync)>,
+) -> Result<(Value, usize), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let mut client = open_zip(jar)?;
     let version = pyjson::loads(&zip_text(&mut client, "version.json")?)?;
     let mut count = 0;
@@ -1360,6 +1385,9 @@ fn extract_client_resources(
     let mut groups: Vec<Vec<(String, PathBuf)>> = Vec::new();
     let mut group_of = std::collections::HashMap::new();
     for name in zip_names(&client)? {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("Cancelled".into());
+        }
         if !(name.starts_with("assets/") || name.starts_with("data/") || name == "pack.png")
             || name.ends_with('/')
         {
@@ -1379,15 +1407,75 @@ fn extract_client_resources(
         });
         groups[group].push((name, target));
     }
+    let total_members: usize = groups.iter().map(Vec::len).sum();
+    let done = AtomicUsize::new(0);
     pool::map(&groups, |group| {
         // A clone shares the jar's parsed member list and reads at its own offset.
         let mut client = client.clone();
         for (name, target) in group {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err("Cancelled".into());
+            }
             extract_member(&mut client, name, target)?;
+            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == total_members || n % 64 == 0 {
+                if let Some(cb) = on_progress {
+                    cb(n, total_members);
+                }
+            }
         }
         Ok(())
     })?;
     Ok((version, count))
+}
+
+/// Streams a ZIP entry directly to `target` via a temporary file and atomic rename, keeping
+/// memory usage bounded (~64 KB buffer) even for multi-megabyte files.
+pub(crate) fn extract_zip_streaming(
+    archive: &mut Jar,
+    name: &str,
+    target: &Path,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    if let Some(parent) = target.parent() {
+        mkdir(parent)?;
+    }
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let tmp = target.with_file_name(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
+    let write_res = (|| -> Result<(), String> {
+        let mut entry = archive.by_name(name).map_err(|e| format!("{name}: {e}"))?;
+        let mut out = fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = entry.read(&mut buf).map_err(|e| format!("{name}: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])
+                .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        }
+        out.flush().map_err(|e| format!("{}: {e}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(first_err) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(target);
+        if let Err(e) = fs::rename(&tmp, target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("{}: {e} (after {first_err})", target.display()));
+        }
+    }
+    Ok(())
 }
 
 /// Writes one member unless its file already has the member's size and CRC.
@@ -1410,8 +1498,7 @@ fn extract_member(client: &mut Jar, name: &str, target: &Path) -> Result<(), Str
             return Ok(());
         }
     }
-    mkdir(target.parent().unwrap())?;
-    write(target, &zip_bytes(client, name)?)
+    extract_zip_streaming(client, name, target)
 }
 
 fn datagen_reports_missing(root: &Path) -> bool {

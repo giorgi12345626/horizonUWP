@@ -113,8 +113,11 @@ impl Import {
 
     pub(crate) fn commit(mut self) -> Result<PathBuf, String> {
         if let Some(temporary) = &self.temporary {
-            fs::rename(temporary, &self.destination)
-                .map_err(|e| format!("{}: {e}", self.destination.display()))?;
+            if let Err(first_err) = fs::rename(temporary, &self.destination) {
+                let _ = fs::remove_file(&self.destination);
+                fs::rename(temporary, &self.destination)
+                    .map_err(|e| format!("{}: {e} (after {first_err})", self.destination.display()))?;
+            }
         }
         self.temporary = None;
         Ok(self.destination.clone())

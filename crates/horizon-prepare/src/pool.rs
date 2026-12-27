@@ -7,6 +7,7 @@ use std::sync::Mutex;
 /// How many threads each copying, hashing or compiling step spreads over: HORIZON_PREPARE_JOBS,
 /// else the processors (at most 8). With 1 the lanes run one after another too.
 pub(crate) fn jobs() -> usize {
+    let cap = if cfg!(target_abi = "uwp") { 4 } else { 8 };
     std::env::var("HORIZON_PREPARE_JOBS")
         .ok()
         .and_then(|n| n.trim().parse::<usize>().ok())
@@ -14,7 +15,7 @@ pub(crate) fn jobs() -> usize {
         .unwrap_or_else(|| {
             std::thread::available_parallelism()
                 .map_or(1, |n| n.get())
-                .min(8)
+                .min(cap)
         })
 }
 

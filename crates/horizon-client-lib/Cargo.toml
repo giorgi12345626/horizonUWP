@@ -117,6 +117,10 @@ wgpu = { version = "31.0.1", default-features = false, features = ["dx12"] }
 # Use the registered URI handler without routing links through Explorer/cmd.
 open = { version = "5.4.5", features = ["shellexecute-on-windows"] }
 
+[target.'cfg(target_abi = "uwp")'.dependencies]
+# Pure-Rust resource assembly without Java (`facts::assemble_with_options`) on Xbox UWP.
+horizon-prepare = { path = "../horizon-prepare" }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # Splitscreen: a window filling a monitor goes over its menu bar (game/runtime/split/windows.rs
 # `above_menu_bar`); all already in the tree through winit and wgpu.

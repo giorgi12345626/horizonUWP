@@ -213,6 +213,8 @@ pub mod title;
 pub mod toasts;
 pub mod ui_theme;
 pub mod uwp_auth;
+#[cfg(target_abi = "uwp")]
+pub mod uwp_resources;
 pub mod vanillagen;
 pub mod viewed_levels_net;
 pub mod voxel_occlusion;

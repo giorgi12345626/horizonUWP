@@ -8,6 +8,7 @@ param(
     [string]$Version = "0.2.3.0",
     [string]$PfxPath = "",
     [string]$PfxPassword = "HorizonDevPass!",
+    [string]$FactsZipPath = "",
     [switch]$SkipBuild,
     [switch]$SkipSign
 )
@@ -111,6 +112,15 @@ New-PaddedPng $SrcIcon (Join-Path $AssetsDir "Square44x44Logo.png") 44 44 36
 New-PaddedPng $SrcIcon (Join-Path $AssetsDir "Square150x150Logo.png") 150 150 96
 New-PaddedPng $SrcIcon (Join-Path $AssetsDir "Wide310x150Logo.png") 310 150 96
 New-PaddedPng $SrcIcon (Join-Path $AssetsDir "SplashScreen.png") 620 300 140
+
+if ($FactsZipPath) {
+    if (-not (Test-Path $FactsZipPath)) { throw "Provided -FactsZipPath not found: $FactsZipPath" }
+    $ResolvedFacts = (Resolve-Path $FactsZipPath).Path
+    $StagedFacts = Join-Path $AssetsDir "horizon-facts-26.4.1.zip"
+    Copy-Item $ResolvedFacts $StagedFacts -Force
+    $factsMb = [math]::Round((Get-Item $StagedFacts).Length / 1MB, 2)
+    Write-Host "Bundled facts archive: $StagedFacts ($factsMb MB)"
+}
 
 # Copy VC++ UWP Store CRT runtime DLLs if available (optional sideload aid)
 $MsvcRedist = Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft Visual Studio" -Recurse -Filter "vcruntime140_app.dll" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "\\x64\\" } | Select-Object -First 1

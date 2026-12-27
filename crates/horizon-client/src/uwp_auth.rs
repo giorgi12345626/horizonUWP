@@ -585,7 +585,7 @@ fn interleave_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     out
 }
 
-struct InterleavedResolver;
+pub(crate) struct InterleavedResolver;
 
 impl ureq::Resolver for InterleavedResolver {
     fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {

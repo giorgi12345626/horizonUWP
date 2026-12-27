@@ -1418,7 +1418,12 @@ pub(crate) fn reuse_verified(
     root: &Path,
     log: Log,
 ) -> Result<Option<(Artifacts, Vec<PathBuf>)>, String> {
-    let root = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    #[cfg(target_abi = "uwp")]
+    let root = std::path::absolute(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    #[cfg(not(target_abi = "uwp"))]
+    let root = fs::canonicalize(root)
+        .or_else(|_| std::path::absolute(root))
+        .map_err(|e| format!("{}: {e}", root.display()))?;
     let lock = Lock::read(&root)?;
     let checked = |directory: PathBuf| -> Result<(Artifacts, Vec<PathBuf>), String> {
         let candidate = Lock {

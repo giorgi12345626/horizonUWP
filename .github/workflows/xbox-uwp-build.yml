@@ -166,7 +166,7 @@ jobs:
             --no-default-features `
             --features "audio,controllers,system-allocator" `
             --profile $env:BUILD_PROFILE `
-            -j 2
+            -j 4
           if ($LASTEXITCODE -ne 0) {
             throw "cargo +nightly build failed with exit code $LASTEXITCODE"
           }

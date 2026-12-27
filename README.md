@@ -15,6 +15,7 @@
 <p align="center">
   <a href="README_XBOX.md"><b>Xbox Install &amp; Build Guide</b></a> ·
   <a href="https://github.com/giorgi12345626/horizonUWP/releases"><b>Xbox Releases</b></a> ·
+  <a href="https://youtu.be/gs8sknVHbrg"><b>Gameplay Video</b></a> ·
   <a href="https://github.com/giorgi12345626/horizonUWP/issues"><b>Report Xbox Bugs</b></a> ·
   <a href="https://github.com/horizon-rust/horizon"><b>Upstream Horizon (PC/Mac/Linux)</b></a>
   <!-- TODO: Раскомментируй строку ниже, если заведёшь Discord-сервер для порта
@@ -27,8 +28,14 @@
 > - Looking for the official desktop launcher (Windows, macOS, Linux)? Download it only from [playhorizon.dev](https://playhorizon.dev/download) or [horizon-rust/horizon](https://github.com/horizon-rust/horizon/releases).
 > - Please **do not** report Xbox UWP bugs to the upstream Horizon repository or their Discord — open an issue [here](https://github.com/giorgi12345626/horizonUWP/issues) instead.
 
+<h2 align="center">Gameplay Demo (Xbox Series X|S)</h2>
+
 <p align="center">
-  <img src="docs/media/readme/hero-lookout.webp" alt="Horizon in-game screenshot: a player's view from a wooden lookout over a village" width="100%">
+  <a href="https://youtu.be/gs8sknVHbrg">
+    <img src="https://img.youtube.com/vi/gs8sknVHbrg/maxresdefault.jpg" alt="Horizon UWP running on Xbox Series X|S Developer Mode" width="85%">
+  </a>
+  <br>
+  <a href="https://youtu.be/gs8sknVHbrg"><b>▶ Watch gameplay on YouTube</b></a>
 </p>
 
 <h2 align="center">What this port adds</h2>

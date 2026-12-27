@@ -81,4 +81,15 @@ python3 tools/lang_coverage.py --summary --show-keys
 
 ## Docs
 
-[CONTRIBUTING.md](CONTRIBUTING.md) · [docs/architecture.md](docs/architecture.md) · [docs/parity-workflow.md](docs/parity-workflow.md) · [docs/native-client.md](docs/native-client.md) · [docs/server-levels.md](docs/server-levels.md) · [docs/rust-parity.md](docs/rust-parity.md) · [docs/known-issues.md](docs/known-issues.md) · [docs/release-flow.md](docs/release-flow.md) · [docs/README.md](docs/README.md)
+[CONTRIBUTING.md](CONTRIBUTING.md) · [docs/architecture.md](docs/architecture.md) · [docs/parity-workflow.md](docs/parity-workflow.md) · [docs/native-client.md](docs/native-client.md) · [docs/server-levels.md](docs/server-levels.md) · [docs/rust-parity.md](docs/rust-parity.md) · [docs/known-issues.md](docs/known-issues.md) · [docs/release-flow.md](docs/release-flow.md) · [docs/README.md](docs/README.md) · [README_XBOX.md](README_XBOX.md)
+
+## Xbox UWP (`xbox-uwp`) — жёсткие правила для агента
+
+- **Таргет и сборка:** `x86_64-uwp-windows-msvc`, профиль `xbox-release` (`-C target-cpu=znver2`). Не запускать долгую сборку `xbox-release` без явного запроса — сначала всегда `cargo +nightly check --target x86_64-uwp-windows-msvc`.
+- **Проверки бинарника:** после любой сборки проверять `dumpbin /HEADERS` (`App Container`) и `dumpbin /DEPENDENTS` — **ноль** запрещённых desktop DLL (`user32`, `gdi32`, `shell32`, `winhttp`, `crypt32`, `secur32`).
+- **Сеть:** все HTTP/HTTPS-запросы строго через `ureq 2.12.1` (`rustls` + `ring` + `webpki-roots`) и `InterleavedResolver` из `uwp_auth.rs`.
+- **WASM и ОЗУ:** лимит консоли 5120 MiB; `wasmtime` на UWP строго в режиме интерпретатора `pulley64`, `signals_based_traps(false)`, `memory_guard_size(0)` (без JIT и `PAGE_EXECUTE_READ`).
+- **Файловая система UWP:** не использовать `fs::canonicalize`, `fs::hard_link`, OS file locks и пофайловый `sync_all()` в массовых циклах.
+- **Неприкосновенные модули:** не ломать `[patch.crates-io]` (`third_party/` `winit`/`cpal`), прямой опрос `Windows.Gaming.Input`, защиту правого стика от USB-мыши, `uwp_auth.rs`, `uwp_resources.rs` (`facts::assemble`), `mod_registry.rs` и `pack_browser.rs`.
+- **Git и секреты:** никогда не коммитить `.appx`, `.pfx`, `msa_client_id.txt`, `horizon-facts-*.zip`, `horizon-wasm-std.wasm`.
+- **Упаковка:** не запускать `build_appx.ps1` и не деплоить на Xbox без явной команды; дефолты в скрипте оставлять нейтральными.

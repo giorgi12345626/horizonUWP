@@ -22,8 +22,10 @@ $env:HORIZON_GAME_BUILD_ID = "horizon-uwp-dev"
 
 $SdkBin = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.0.26100.0\x64"
 $MakeAppx = Join-Path $SdkBin "makeappx.exe"
+$MakePri = Join-Path $SdkBin "makepri.exe"
 $SignTool = Join-Path $SdkBin "signtool.exe"
 if (-not (Test-Path $MakeAppx)) { throw "makeappx.exe not found at $MakeAppx" }
+if (-not (Test-Path $MakePri)) { throw "makepri.exe not found at $MakePri" }
 
 $StageDir = Join-Path $RepoRoot "target\uwp-appx-stage"
 $AssetsDir = Join-Path $StageDir "Assets"
@@ -54,17 +56,6 @@ Write-Host "Using executable: $ExePath ($([math]::Round((Get-Item $ExePath).Leng
 if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }
 New-Item -ItemType Directory -Path $AssetsDir -Force | Out-Null
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
-
-Copy-Item $ExePath (Join-Path $StageDir "$Bin.exe") -Force
-
-if ($WasmStdPath) {
-    if (-not (Test-Path $WasmStdPath)) { throw "Provided -WasmStdPath not found: $WasmStdPath" }
-    $ResolvedWasmStd = (Resolve-Path $WasmStdPath).Path
-    $StagedWasmStd = Join-Path $StageDir "horizon-wasm-std.wasm"
-    Copy-Item $ResolvedWasmStd $StagedWasmStd -Force
-    $wasmMb = [math]::Round((Get-Item $StagedWasmStd).Length / 1MB, 2)
-    Write-Host "Bundled WASM std runtime: $StagedWasmStd ($wasmMb MB)"
-}
 
 # Generate staged AppxManifest.xml with requested identity/display parameters
 [xml]$manifestXml = Get-Content (Join-Path $PSScriptRoot "AppxManifest.xml") -Raw -Encoding UTF8
@@ -99,29 +90,55 @@ try {
 }
 Write-Host "Staged AppxManifest.xml: Name=$PackageName Publisher=$Publisher Version=$Version DisplayName=$DisplayName"
 
-# Copy and resize icons from packaging/icons/hicolor/ using System.Drawing
-Add-Type -AssemblyName System.Drawing
-$SrcIcon = Join-Path $RepoRoot "packaging\icons\hicolor\256x256\apps\horizon.png"
-if (-not (Test-Path $SrcIcon)) { throw "Source icon not found: $SrcIcon" }
-
-function New-PaddedPng([string]$Src, [string]$Dst, [int]$W, [int]$H, [int]$LogoSize) {
-    $srcImg = [System.Drawing.Image]::FromFile($Src)
-    $bmp = New-Object System.Drawing.Bitmap($W, $H)
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.Clear([System.Drawing.Color]::FromArgb(255, 16, 24, 40))
-    $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-    $x = [int](($W - $LogoSize) / 2)
-    $y = [int](($H - $LogoSize) / 2)
-    $g.DrawImage($srcImg, $x, $y, $LogoSize, $LogoSize)
-    $bmp.Save($Dst, [System.Drawing.Imaging.ImageFormat]::Png)
-    $g.Dispose(); $bmp.Dispose(); $srcImg.Dispose()
+# Copy pre-generated Horizon dashboard tiles and splash assets (scale-100 + scale-200)
+$SrcAssetsDir = Join-Path $PSScriptRoot "Assets"
+if (-not (Test-Path $SrcAssetsDir)) { throw "UWP Assets directory not found: $SrcAssetsDir" }
+$AssetFiles = Get-ChildItem -Path $SrcAssetsDir -Filter "*.png" -File
+if ($AssetFiles.Count -eq 0) { throw "No PNG assets found in $SrcAssetsDir" }
+foreach ($f in $AssetFiles) {
+    Copy-Item $f.FullName (Join-Path $AssetsDir $f.Name) -Force
 }
 
-New-PaddedPng $SrcIcon (Join-Path $AssetsDir "StoreLogo.png") 50 50 40
-New-PaddedPng $SrcIcon (Join-Path $AssetsDir "Square44x44Logo.png") 44 44 36
-New-PaddedPng $SrcIcon (Join-Path $AssetsDir "Square150x150Logo.png") 150 150 96
-New-PaddedPng $SrcIcon (Join-Path $AssetsDir "Wide310x150Logo.png") 310 150 96
-New-PaddedPng $SrcIcon (Join-Path $AssetsDir "SplashScreen.png") 620 300 140
+# Verify every manifest-referenced visual asset exists in the staged Assets folder
+$RequiredAssets = @(
+    $manifestXml.SelectSingleNode("/m:Package/m:Properties/m:Logo", $ns).InnerText,
+    $visualNode.GetAttribute("Square44x44Logo"),
+    $visualNode.GetAttribute("Square150x150Logo"),
+    $visualNode.SelectSingleNode("uap:DefaultTile", $ns).GetAttribute("Wide310x150Logo"),
+    $visualNode.SelectSingleNode("uap:SplashScreen", $ns).GetAttribute("Image")
+) | Where-Object { $_ }
+foreach ($relAsset in $RequiredAssets) {
+    $fullAsset = Join-Path $StageDir $relAsset
+    if (-not (Test-Path $fullAsset)) {
+        throw "Manifest-referenced asset missing after staging: $relAsset"
+    }
+}
+
+# Build unified resources.pri (single .appx, indexing scale-100 base + scale-200 Xbox shell variants)
+$PriConfigPath = Join-Path $OutDir "priconfig.xml"
+$TempPriPath = Join-Path $OutDir "resources.pri"
+& $MakePri createconfig /cf $PriConfigPath /dq lang-en-US_scale-100 /pv 10.0.0 /o | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "makepri createconfig failed with exit code $LASTEXITCODE" }
+[xml]$priCfgXml = Get-Content $PriConfigPath -Raw -Encoding UTF8
+$pkgNode = $priCfgXml.SelectSingleNode("/resources/packaging")
+if ($pkgNode) { $null = $pkgNode.ParentNode.RemoveChild($pkgNode) }
+$priCfgXml.Save($PriConfigPath)
+& $MakePri new /pr $StageDir /cf $PriConfigPath /mn $stagedManifestPath /of $TempPriPath /o
+if ($LASTEXITCODE -ne 0) { throw "makepri new failed with exit code $LASTEXITCODE" }
+Move-Item $TempPriPath (Join-Path $StageDir "resources.pri") -Force
+Remove-Item $PriConfigPath -Force -ErrorAction SilentlyContinue
+Write-Host "Staged $($AssetFiles.Count) UWP visual assets + unified resources.pri"
+
+Copy-Item $ExePath (Join-Path $StageDir "$Bin.exe") -Force
+
+if ($WasmStdPath) {
+    if (-not (Test-Path $WasmStdPath)) { throw "Provided -WasmStdPath not found: $WasmStdPath" }
+    $ResolvedWasmStd = (Resolve-Path $WasmStdPath).Path
+    $StagedWasmStd = Join-Path $StageDir "horizon-wasm-std.wasm"
+    Copy-Item $ResolvedWasmStd $StagedWasmStd -Force
+    $wasmMb = [math]::Round((Get-Item $StagedWasmStd).Length / 1MB, 2)
+    Write-Host "Bundled WASM std runtime: $StagedWasmStd ($wasmMb MB)"
+}
 
 if ($FactsZipPath) {
     if (-not (Test-Path $FactsZipPath)) { throw "Provided -FactsZipPath not found: $FactsZipPath" }

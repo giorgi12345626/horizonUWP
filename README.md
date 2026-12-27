@@ -20,7 +20,8 @@
   <a href="https://playhorizon.dev/docs/"><b>Docs</b></a> ·
   <a href="https://playhorizon.dev/mods"><b>Mods</b></a> ·
   <a href="#official-smp"><b>SMP</b></a> ·
-  <a href="https://discord.gg/playhorizon"><b>Discord</b></a>
+  <a href="https://discord.gg/playhorizon"><b>Discord</b></a> ·
+  <a href="README_XBOX.md"><b>Xbox Series X|S (Dev Mode)</b></a>
 </p>
 
 <p align="center">

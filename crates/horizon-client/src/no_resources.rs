@@ -251,6 +251,141 @@ fn wrap(ui: &Ui, face: Face, size: f32, text: &str, width: f32) -> Vec<String> {
     lines
 }
 
+/// Shortens the middle of `path` (preferring whole path segments, keeping root and
+/// trailing destination directories) so `format!("{prefix}{shortened}")` is guaranteed
+/// to fit within `max_w` dp.
+#[cfg(any(target_abi = "uwp", test))]
+fn shorten_path_middle(
+    ui: &Ui,
+    face: Face,
+    size: f32,
+    prefix: &str,
+    path: &str,
+    max_w: f32,
+) -> String {
+    let full = format!("{prefix}{path}");
+    if ui.measure(face, size, &full) <= max_w {
+        return full;
+    }
+
+    let sep = if path.contains('\\') { '\\' } else { '/' };
+    let sep_str = if sep == '\\' { "\\" } else { "/" };
+    let leading_sep = &path[..path.len() - path.trim_start_matches(sep).len()];
+    let parts: Vec<&str> = path.split(sep).filter(|s| !s.is_empty()).collect();
+
+    if parts.len() >= 3 {
+        let mut best: Option<(usize, usize, usize, String)> = None;
+        for head_n in 1..parts.len() {
+            for tail_n in 1..(parts.len() - head_n) {
+                let head = parts[..head_n].join(sep_str);
+                let tail = parts[parts.len() - tail_n..].join(sep_str);
+                let candidate = format!("{prefix}{leading_sep}{head}{sep_str}...{sep_str}{tail}");
+                if ui.measure(face, size, &candidate) <= max_w {
+                    // Prioritize preserving up to the last 3 destination components
+                    // (e.g. `LocalState\resources\26.4.1`), then up to 2 leading
+                    // components (e.g. `Q:\Users`), then the longest readable fit.
+                    let key = (tail_n.min(3), head_n.min(2), candidate.len());
+                    if best
+                        .as_ref()
+                        .is_none_or(|(bt, bh, bl, _)| key > (*bt, *bh, *bl))
+                    {
+                        best = Some((key.0, key.1, key.2, candidate));
+                    }
+                }
+            }
+        }
+        if let Some((_, _, _, chosen)) = best {
+            return chosen;
+        }
+    }
+
+    // Character-level middle truncation fallback when a single component is too wide.
+    let chars: Vec<char> = path.chars().collect();
+    if chars.len() >= 4 {
+        for keep in (2..chars.len()).rev() {
+            let tail_len = (keep * 2 / 3).max(1).min(keep - 1);
+            let head_len = keep - tail_len;
+            let head: String = chars[..head_len].iter().copied().collect();
+            let tail: String = chars[chars.len() - tail_len..].iter().copied().collect();
+            let candidate = format!("{prefix}{head}...{tail}");
+            if ui.measure(face, size, &candidate) <= max_w {
+                return candidate;
+            }
+        }
+    }
+
+    // Final hard clamp for extremely narrow widths.
+    let all: Vec<char> = full.chars().collect();
+    for end in (1..all.len()).rev() {
+        let head: String = all[..end].iter().copied().collect();
+        let candidate = format!("{head}...");
+        if ui.measure(face, size, &candidate) <= max_w {
+            return candidate;
+        }
+    }
+    "...".into()
+}
+
+/// Like [`wrap`], but also splits oversized unbroken tokens (such as long UWP paths
+/// or URLs) at separator or character boundaries so no line exceeds `width` dp.
+#[cfg(any(target_abi = "uwp", test))]
+fn wrap_clamped(ui: &Ui, face: Face, size: f32, text: &str, width: f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        let candidate = if line.is_empty() {
+            word.to_owned()
+        } else {
+            format!("{line} {word}")
+        };
+        if ui.measure(face, size, &candidate) <= width {
+            line = candidate;
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        if ui.measure(face, size, word) <= width {
+            line = word.to_owned();
+            continue;
+        }
+        let mut rest = word;
+        while !rest.is_empty() {
+            if ui.measure(face, size, rest) <= width {
+                line = rest.to_owned();
+                break;
+            }
+            let mut split_byte = 0;
+            let mut last_sep_byte = 0;
+            for (idx, ch) in rest.char_indices() {
+                let end = idx + ch.len_utf8();
+                if ui.measure(face, size, &rest[..end]) <= width {
+                    split_byte = end;
+                    if matches!(ch, '\\' | '/' | '-' | '_' | '.') {
+                        last_sep_byte = end;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if split_byte == 0 {
+                split_byte = rest.chars().next().map_or(rest.len(), char::len_utf8);
+            }
+            let cut = if last_sep_byte > 0 && last_sep_byte >= split_byte / 2 {
+                last_sep_byte
+            } else {
+                split_byte
+            };
+            lines.push(rest[..cut].to_owned());
+            rest = &rest[cut..];
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
 /// Interactive Xbox UWP setup screen that downloads official Minecraft 26.4.1 resources from
 /// Mojang and assembles them with `horizon_prepare::facts::assemble` (without Java), drawn
 /// solely with Horizon's bundled design-system fonts (`ui_theme::Ui`).
@@ -703,18 +838,32 @@ pub mod uwp_setup {
             y += TITLE_LINE + 10.0;
 
             let subtitle_y = y;
+            let target_str = self.target_dir.display().to_string();
+            let display_reason = if !target_str.is_empty() && self.missing_reason.contains(&target_str) {
+                let short_target =
+                    shorten_path_middle(ui, Face::Regular, body(), "", &target_str, width);
+                self.missing_reason.replace(&target_str, &short_target)
+            } else {
+                self.missing_reason.clone()
+            };
             let info_text = match &self.phase {
                 Phase::Done => "All official Minecraft 26.4.1 assets, sounds, fonts, and Horizon tables are ready in LocalState. Restart Horizon Xbox to play.".to_owned(),
                 _ => format!(
-                    "Missing or incomplete resources ({}). Download size: ~503 MB from official Mojang servers (resume supported).",
-                    self.missing_reason
+                    "Missing or incomplete resources ({display_reason}). Download size: ~503 MB from official Mojang servers (resume supported)."
                 ),
             };
-            let info_lines = wrap(ui, Face::Regular, body(), &info_text, width);
+            let info_lines = wrap_clamped(ui, Face::Regular, body(), &info_text, width);
             y += info_lines.len() as f32 * LINE + 10.0;
 
             let source_y = y;
-            y += SMALL_LINE + 14.0;
+            let source_text = format!(
+                "Facts table ({}): {}",
+                uwp_resources::FACTS_FILENAME,
+                self.facts_source.description()
+            );
+            let source_lines =
+                wrap_clamped(ui, Face::Regular, ui_theme::small(), &source_text, width);
+            y += source_lines.len() as f32 * SMALL_LINE + 14.0;
 
             let mut url_field = None;
             let mut url_label_y = None;
@@ -737,9 +886,9 @@ pub mod uwp_setup {
                 Phase::Failed(err) => Some((
                     ERROR_PLATE,
                     ERROR_TEXT,
-                    wrap(
+                    wrap_clamped(
                         ui,
-                        Face::Regular,
+                        Face::Medium,
                         ui_theme::small(),
                         &format!("{err}  (Cached files are kept — press Retry to resume.)"),
                         width - 24.0,
@@ -748,9 +897,9 @@ pub mod uwp_setup {
                 Phase::Cancelled => Some((
                     ERROR_PLATE,
                     ERROR_TEXT,
-                    wrap(
+                    wrap_clamped(
                         ui,
-                        Face::Regular,
+                        Face::Medium,
                         ui_theme::small(),
                         "Download cancelled. Already downloaded valid files stay cached — press Retry Download to resume.",
                         width - 24.0,
@@ -759,7 +908,7 @@ pub mod uwp_setup {
                 Phase::Done => Some((
                     GREEN_PLATE,
                     GREEN_TEXT,
-                    wrap(
+                    wrap_clamped(
                         ui,
                         Face::Medium,
                         body(),
@@ -866,6 +1015,20 @@ pub mod uwp_setup {
                 }
             }
             let footer_y = by + h + 20.0;
+            let target_line = shorten_path_middle(
+                ui,
+                Face::Regular,
+                ui_theme::small(),
+                "Target folder: ",
+                &target_str,
+                width,
+            );
+            let hints = if self.osk.is_some() {
+                "On-Screen Keyboard active: D-Pad Move   A Type   X Delete   LB/RB Symbols   Start Done   B Close"
+            } else {
+                "Controls: D-Pad / Stick Navigate   A Select   B Back / Cancel   Keyboard & USB Mouse supported"
+            };
+            let hint_lines = wrap_clamped(ui, Face::Regular, ui_theme::small(), hints, width);
 
             SetupLayout {
                 x,
@@ -874,6 +1037,7 @@ pub mod uwp_setup {
                 subtitle_y,
                 info_lines,
                 source_y,
+                source_lines,
                 url_label_y,
                 url_field,
                 progress_y,
@@ -881,6 +1045,8 @@ pub mod uwp_setup {
                 banner_lines,
                 buttons,
                 footer_y,
+                target_line,
+                hint_lines,
             }
         }
 
@@ -917,20 +1083,19 @@ pub mod uwp_setup {
                 iy += LINE;
             }
 
-            let source_line = format!(
-                "Facts table ({}): {}",
-                uwp_resources::FACTS_FILENAME,
-                self.facts_source.description()
-            );
-            ui.text_line(
-                Face::Regular,
-                ui_theme::small(),
-                SMALL_LINE,
-                layout.x,
-                layout.source_y,
-                color::muted(),
-                &source_line,
-            );
+            let mut sy = layout.source_y;
+            for line in &layout.source_lines {
+                ui.text_line(
+                    Face::Regular,
+                    ui_theme::small(),
+                    SMALL_LINE,
+                    layout.x,
+                    sy,
+                    color::muted(),
+                    line,
+                );
+                sy += SMALL_LINE;
+            }
 
             if let (Some(label_y), Some(field)) = (layout.url_label_y, layout.url_field) {
                 ui.text_line(
@@ -989,6 +1154,14 @@ pub mod uwp_setup {
                 let pct = (self.progress.fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
                 let pct_text = format!("{pct}%");
                 let pct_w = ui.measure(Face::Mono, body(), &pct_text);
+                let stage_max_w = (layout.width - pct_w - 12.0).max(40.0);
+                let stage_text = clip_right_to_fit(
+                    ui,
+                    Face::Medium,
+                    body(),
+                    &self.progress.stage_label,
+                    stage_max_w,
+                );
                 ui.text_line(
                     Face::Medium,
                     body(),
@@ -996,7 +1169,7 @@ pub mod uwp_setup {
                     layout.x,
                     py,
                     color::text(),
-                    &self.progress.stage_label,
+                    &stage_text,
                 );
                 ui.text_line(
                     Face::Mono,
@@ -1094,7 +1267,6 @@ pub mod uwp_setup {
                 ui.text_line(Face::Medium, button_text(), bh, lx, by, ink, &btn.label);
             }
 
-            let target_line = format!("Target folder: {}", self.target_dir.display());
             ui.text_line(
                 Face::Regular,
                 ui_theme::small(),
@@ -1102,23 +1274,22 @@ pub mod uwp_setup {
                 layout.x,
                 layout.footer_y,
                 color::muted(),
-                &clip_right_to_fit(ui, Face::Regular, ui_theme::small(), &target_line, layout.width),
+                &layout.target_line,
             );
 
-            let hints = if self.osk.is_some() {
-                "On-Screen Keyboard active: D-Pad Move   A Type   X Delete   LB/RB Symbols   Start Done   B Close"
-            } else {
-                "Controls: D-Pad / Stick Navigate   A Select   B Back / Cancel   Keyboard & USB Mouse supported"
-            };
-            ui.text_line(
-                Face::Regular,
-                ui_theme::small(),
-                SMALL_LINE,
-                layout.x,
-                layout.footer_y + SMALL_LINE + 6.0,
-                color::muted(),
-                hints,
-            );
+            let mut hy = layout.footer_y + SMALL_LINE + 6.0;
+            for line in &layout.hint_lines {
+                ui.text_line(
+                    Face::Regular,
+                    ui_theme::small(),
+                    SMALL_LINE,
+                    layout.x,
+                    hy,
+                    color::muted(),
+                    line,
+                );
+                hy += SMALL_LINE;
+            }
 
             if let Some(kb) = &self.osk {
                 let glyphs = Glyphs::of(&PadSettings::default(), GlyphStyle::Xbox);
@@ -1148,6 +1319,7 @@ pub mod uwp_setup {
         subtitle_y: f32,
         info_lines: Vec<String>,
         source_y: f32,
+        source_lines: Vec<String>,
         url_label_y: Option<f32>,
         url_field: Option<[f32; 4]>,
         progress_y: Option<f32>,
@@ -1155,6 +1327,8 @@ pub mod uwp_setup {
         banner_lines: Option<(u32, u32, Vec<String>)>,
         buttons: Vec<SetupButton>,
         footer_y: f32,
+        target_line: String,
+        hint_lines: Vec<String>,
     }
 
     fn rect_contains(r: [f32; 4], (cx, cy): (f32, f32)) -> bool {
@@ -1355,5 +1529,55 @@ mod tests {
                 assert_eq!(&lines.join(" "), paragraph);
             }
         });
+    }
+
+    #[test]
+    fn uwp_target_folder_and_paths_fit_within_1080p_and_1440p() {
+        let long_uwp_path = r"Q:\Users\UserMgr0\AppData\Local\Packages\HorizonRust.XboxDevMode_1234567890abc\LocalState\resources\26.4.1";
+        for size in [[1920, 1080], [2560, 1440], [1280, 720], [800, 600]] {
+            with_ui(size, (0.0, 0.0), |ui| {
+                let col_w = 680.0_f32.min(ui.w - 64.0).max(260.0);
+                let narrow_w = 340.0_f32;
+
+                // Middle-shortening at full column width and narrow width fits strictly inside bounds
+                // and keeps both the drive root and the destination suffix.
+                for max_w in [col_w, narrow_w] {
+                    let shown = shorten_path_middle(
+                        ui,
+                        Face::Regular,
+                        ui_theme::small(),
+                        "Target folder: ",
+                        long_uwp_path,
+                        max_w,
+                    );
+                    assert!(
+                        ui.measure(Face::Regular, ui_theme::small(), &shown) <= max_w,
+                        "{size:?} max_w={max_w}: {shown}"
+                    );
+                    assert!(shown.starts_with(r"Target folder: Q:\"), "{shown}");
+                    assert!(shown.ends_with(r"LocalState\resources\26.4.1"), "{shown}");
+                    if ui.measure(
+                        Face::Regular,
+                        ui_theme::small(),
+                        &format!("Target folder: {long_uwp_path}"),
+                    ) > max_w
+                    {
+                        assert!(shown.contains("..."), "{shown}");
+                    }
+                }
+
+                // Unbroken paths inside paragraphs wrap cleanly inside the column width.
+                let para = format!(
+                    "Missing or incomplete resources (Missing horizon-resources.json in {long_uwp_path})."
+                );
+                let lines = wrap_clamped(ui, Face::Regular, body(), &para, col_w);
+                for line in &lines {
+                    assert!(
+                        ui.measure(Face::Regular, body(), line) <= col_w,
+                        "{size:?}: overflowed line: {line}"
+                    );
+                }
+            });
+        }
     }
 }

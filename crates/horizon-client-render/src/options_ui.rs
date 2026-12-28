@@ -993,6 +993,9 @@ impl Opt {
             Opt::PadKeyboard => tr(match s.controller.keyboard {
                 gamepad::TextKeyboard::Auto => "horizon.options.keyboard.auto",
                 gamepad::TextKeyboard::Horizon => "horizon.options.keyboard.horizon",
+                #[cfg(target_abi = "uwp")]
+                gamepad::TextKeyboard::Steam => "horizon.options.keyboard.horizon",
+                #[cfg(not(target_abi = "uwp"))]
                 gamepad::TextKeyboard::Steam => "horizon.options.keyboard.steam",
             }),
             Opt::PadRadialMode | Opt::PadRadialStick => self.radial_text(s),
@@ -1346,12 +1349,18 @@ impl Opt {
                 s.controller.guide_detail = all[usize::from(next(i, 3))];
             }
             Opt::PadKeyboard => {
-                let all = gamepad::TextKeyboard::ALL;
+                #[cfg(target_abi = "uwp")]
+                let all: &[gamepad::TextKeyboard] = &[
+                    gamepad::TextKeyboard::Auto,
+                    gamepad::TextKeyboard::Horizon,
+                ];
+                #[cfg(not(target_abi = "uwp"))]
+                let all: &[gamepad::TextKeyboard] = &gamepad::TextKeyboard::ALL;
                 let i = all
                     .iter()
                     .position(|k| *k == s.controller.keyboard)
                     .unwrap_or(0) as u8;
-                s.controller.keyboard = all[usize::from(next(i, 3))];
+                s.controller.keyboard = all[usize::from(next(i, all.len() as u8))];
             }
             Opt::PadRadialMode | Opt::PadRadialStick => self.radial_step(s, back),
             _ => {}

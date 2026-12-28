@@ -15,7 +15,7 @@ use horizon_client::{
 use mod_api::{ScreenAction, ScreenActionSource};
 use winit::{
     event::{DeviceId, ElementState, MouseButton, WindowEvent},
-    keyboard::KeyCode,
+    keyboard::{KeyCode, PhysicalKey},
 };
 
 impl Game<'_> {
@@ -424,12 +424,19 @@ impl Game<'_> {
                 self.pad.menu.real_pointer = Some(*position);
                 return false;
             }
-            // In menus while the gamepad owns input, ignore sub-2px pointer jitter.
-            if self.pad.in_use
-                && let Some(prev) = self.pad.menu.real_pointer
-                && (position.x - prev.x).hypot(position.y - prev.y) < 2.0
-            {
-                return true;
+            // In menus while the gamepad owns input, record the first stray pointer
+            // position without stealing focus and ignore sub-2px pointer jitter.
+            if self.pad.in_use {
+                match self.pad.menu.real_pointer {
+                    None => {
+                        self.pad.menu.real_pointer = Some(*position);
+                        return true;
+                    }
+                    Some(prev) if (position.x - prev.x).hypot(position.y - prev.y) < 2.0 => {
+                        return true;
+                    }
+                    Some(_) => {}
+                }
             }
         }
         #[cfg(target_abi = "uwp")]
@@ -443,7 +450,12 @@ impl Game<'_> {
             WindowEvent::CursorMoved { position, .. } => {
                 self.pad.menu.real_pointer != Some(*position) && !self.pad_radial_captures()
             }
-            WindowEvent::KeyboardInput { event, .. } => event.state == ElementState::Pressed,
+            WindowEvent::KeyboardInput { event, .. } => {
+                event.state == ElementState::Pressed
+                    && !event.repeat
+                    && !(matches!(event.physical_key, PhysicalKey::Unidentified(_))
+                        && event.text.is_none())
+            }
             WindowEvent::MouseInput { state, .. } => *state == ElementState::Pressed,
             WindowEvent::MouseWheel { .. } => true,
             _ => false,

@@ -421,6 +421,8 @@ pub struct PackScreen {
     browser_search: TextField,
     /// The browser's search box has the keyboard.
     browser_focus: bool,
+    /// Vertical scroll offset of the Modrinth resource pack browser in GUI pixels.
+    browser_scroll: f64,
     /// Which atlas slot holds which icon, kept from one frame to the next
     /// ([`PackScreen::bind_icons`]).
     icon_slots: std::cell::RefCell<IconSlots>,
@@ -563,6 +565,7 @@ impl PackScreen {
                 field
             },
             browser_focus: false,
+            browser_scroll: 0.0,
             icon_slots: Default::default(),
             changed: false,
             mouse_input: false,
@@ -605,6 +608,9 @@ impl PackScreen {
         let w = self.width;
         self.lists[0].update_size(200, content, w / 2 - 15 - 200, 49);
         self.lists[1].update_size(200, content, w / 2 + 15, 49);
+        self.browser_scroll = self
+            .browser_scroll
+            .clamp(0.0, self.browser_max_scroll() as f64);
     }
     /// `AbstractContainerEventHandler.setFocused` on the screen.
     fn set_focus(&mut self, f: Focus) {
@@ -996,7 +1002,15 @@ impl PackScreen {
         }
     }
     pub fn scroll(&mut self, x: f64, y: f64, amount: f64) {
-        if self.confirm.is_some() || self.search.contains(x, y) {
+        if self.confirm.is_some() {
+            return;
+        }
+        if self.browser.is_some() {
+            let max = self.browser_max_scroll() as f64;
+            self.browser_scroll = (self.browser_scroll - amount * 24.0).clamp(0.0, max);
+            return;
+        }
+        if self.search.contains(x, y) {
             return;
         }
         for l in &mut self.lists {
@@ -1072,6 +1086,7 @@ impl PackScreen {
         browser.search();
         self.browser_search.set_value(m, &self.search.value);
         self.browser_focus = true;
+        self.browser_scroll = 0.0;
         self.browser = Some(browser);
         // Horizon's own screen, so it may ask for the menu panorama.
         self.backdrop = Backdrop::Panorama;
@@ -1080,6 +1095,7 @@ impl PackScreen {
     pub fn close_browser(&mut self) {
         self.browser = None;
         self.browser_focus = false;
+        self.browser_scroll = 0.0;
         self.backdrop = Backdrop::None;
         self.release_browser_icons();
     }
@@ -1087,6 +1103,7 @@ impl PackScreen {
     /// calls this for the Search button and for Enter.
     pub fn browser_submit(&mut self) {
         let query = self.browser_search.value.clone();
+        self.browser_scroll = 0.0;
         if let Some(browser) = &mut self.browser {
             browser.query = query;
             browser.search();
@@ -1170,6 +1187,7 @@ impl PackScreen {
             for ((bx, by), key) in buttons.into_iter().zip(["gui.yes", "gui.no"]) {
                 let hover = d::inside(mouse, bx, by, 150, 20);
                 crate::widgets::widget_cursor(hover, true);
+                crate::widgets::target([bx as f32, by as f32, 150.0, 20.0]);
                 d::button(&mut out, m, &tr(key), bx, by, 150, 20, true, hover, now_ms);
             }
             return out;
@@ -1247,6 +1265,7 @@ impl PackScreen {
                 let (fx, fy, fw, fh) = self.filter_box(i);
                 if d::inside(point, fx, fy, fw, fh) {
                     let query = self.browser_search.value.clone();
+                    self.browser_scroll = 0.0;
                     if let Some(browser) = &mut self.browser {
                         if !browser.filters.insert(i as usize) {
                             browser.filters.remove(&(i as usize));
@@ -1258,16 +1277,18 @@ impl PackScreen {
                     return Some(Action::None);
                 }
             }
-            let fits = self.browser_row_count();
-            let busy = self.browser.as_ref().is_some_and(|b| b.busy);
-            let hits = self.browser.as_ref().map_or(0, |b| b.hits.len() as i32);
-            for i in 0..hits.min(fits) {
-                let (ix, iy) = self.install_button(i);
-                if d::inside(point, ix, iy, INSTALL_W, BACK_H) {
-                    if busy {
-                        return Some(Action::None);
+            let (px, py, pw, ph) = self.browser_area();
+            if d::inside(point, px, py, pw, ph) {
+                let busy = self.browser.as_ref().is_some_and(|b| b.busy);
+                let hits = self.browser.as_ref().map_or(0, |b| b.hits.len() as i32);
+                for i in 0..hits {
+                    let (ix, iy) = self.install_button(i);
+                    if d::inside(point, ix, iy, INSTALL_W, BACK_H) {
+                        if busy {
+                            return Some(Action::None);
+                        }
+                        return Some(Action::BrowsePick(i as usize));
                     }
-                    return Some(Action::BrowsePick(i as usize));
                 }
             }
             // The screen is modal: nothing beneath it takes the click.
@@ -1316,22 +1337,43 @@ impl PackScreen {
         let (_, _, w, _) = self.browser_area();
         if w >= 360 { 2 } else { 1 }
     }
+    /// Total height of all cards currently in the browser grid.
+    fn browser_content_height(&self) -> i32 {
+        let hits = self.browser.as_ref().map_or(0, |b| b.hits.len() as i32);
+        if hits <= 0 {
+            return 0;
+        }
+        let cols = self.browser_columns();
+        let rows = (hits + cols - 1) / cols;
+        rows * ROW_H + (rows - 1) * 6
+    }
+    /// Maximum vertical scroll offset for the browser card grid.
+    fn browser_max_scroll(&self) -> i32 {
+        let (_, _, _, ph) = self.browser_area();
+        (self.browser_content_height() - ph).max(0)
+    }
     /// The card at `i`: its box in the grid.
     fn card_box(&self, i: i32) -> (i32, i32, i32, i32) {
         let (px, py, pw, _) = self.browser_area();
+        let max_scroll = self.browser_max_scroll();
+        let grid_w = pw - if max_scroll > 0 { 8 } else { 0 };
         let cols = self.browser_columns();
-        let cw = (pw - 6 * (cols - 1)) / cols;
+        let cw = (grid_w - 6 * (cols - 1)) / cols;
         let (cx, cy) = (i % cols, i / cols);
-        (px + cx * (cw + 6), py + cy * (ROW_H + 6), cw, ROW_H)
+        let scroll = self
+            .browser_scroll
+            .clamp(0.0, max_scroll as f64)
+            .round() as i32;
+        (
+            px + cx * (cw + 6),
+            py + cy * (ROW_H + 6) - scroll,
+            cw,
+            ROW_H,
+        )
     }
     /// The filter row `i` in the sidebar.
     fn filter_box(&self, i: i32) -> (i32, i32, i32, i32) {
         (6, TOPBAR_H + 18 + i * FILTER_H, SIDEBAR_W - 12, FILTER_H)
-    }
-    /// How many rows fit the column.
-    fn browser_row_count(&self) -> i32 {
-        let (_, _, _, ph) = self.browser_area();
-        (((ph + 6) / (ROW_H + 6)) * self.browser_columns()).max(0)
     }
     /// Horizon's Add button, and the screen it opens. Nothing is drawn
     /// unless the player turned `packBrowser` on, so the screen's vanilla
@@ -1343,6 +1385,8 @@ impl PackScreen {
         let Some(browser) = &self.browser else {
             let (bx, by) = self.add_button(m);
             let hover = d::inside(mouse, bx, by, ADD_SIZE, ADD_SIZE);
+            crate::widgets::widget_cursor(hover, true);
+            crate::widgets::target([bx as f32, by as f32, ADD_SIZE as f32, ADD_SIZE as f32]);
             d::button(
                 out,
                 m,
@@ -1369,11 +1413,10 @@ impl PackScreen {
         d::fill(out, 0, 0, self.width, TOPBAR_H, SIDEBAR_BG);
         let (bx, by) = self.back_button();
         let back_hover = d::inside(mouse, bx, by, BACK_W, BACK_H);
-        crate::widgets::declare_action(
-            crate::widgets::Action::Back,
-            [bx as f32, by as f32, BACK_W as f32, BACK_H as f32],
-            true,
-        );
+        let back_rect = [bx as f32, by as f32, BACK_W as f32, BACK_H as f32];
+        crate::widgets::widget_cursor(back_hover, true);
+        crate::widgets::target(back_rect);
+        crate::widgets::declare_action(crate::widgets::Action::Back, back_rect, true);
         d::button(
             out,
             m,
@@ -1394,6 +1437,11 @@ impl PackScreen {
         let hovered = field.contains(f64::from(mouse.0), f64::from(mouse.1));
         field.draw_hovered(out, m, 0, None, hovered);
         let (sbx, sby) = self.browser_search_button();
+        let search_hover = d::inside(mouse, sbx, sby, SEARCH_BTN_W, 18);
+        crate::widgets::widget_cursor(search_hover, !browser.busy);
+        if !browser.busy {
+            crate::widgets::target([sbx as f32, sby as f32, SEARCH_BTN_W as f32, 18.0]);
+        }
         d::button(
             out,
             m,
@@ -1403,7 +1451,7 @@ impl PackScreen {
             SEARCH_BTN_W,
             18,
             !browser.busy,
-            d::inside(mouse, sbx, sby, SEARCH_BTN_W, 18),
+            search_hover,
             now_ms,
         );
         // The sidebar's heading and its filters.
@@ -1456,17 +1504,21 @@ impl PackScreen {
             d::label(out, &lines, px + 4, py + 20, pw - 8, true);
             return;
         }
-        let fits = self.browser_row_count();
+        let max_scroll = self.browser_max_scroll();
+        let in_view = d::inside(mouse, px, py, pw, ph);
+        out.push(Draw::Scissor {
+            x0: px.clamp(0, self.width),
+            y0: py.clamp(0, self.height),
+            x1: (px + pw).clamp(0, self.width),
+            y1: (py + ph).clamp(0, self.height),
+        });
         for (i, hit) in browser.hits.iter().enumerate() {
             let i = i as i32;
-            if i >= fits {
-                break;
-            }
             let (cx, cy, cw, ch) = self.card_box(i);
-            if cy + ch > py + ph {
-                break;
+            if cy + ch <= py || cy >= py + ph {
+                continue;
             }
-            let over = d::inside(mouse, cx, cy, cw, ch);
+            let over = in_view && d::inside(mouse, cx, cy, cw, ch);
             d::fill(
                 out,
                 cx,
@@ -1547,13 +1599,16 @@ impl PackScreen {
             };
             // Drawn rather than the vanilla button sprite, so it can be the
             // green the design asks for.
-            let hovered = d::inside(mouse, ix, iy, INSTALL_W, BACK_H);
+            let hovered = in_view && d::inside(mouse, ix, iy, INSTALL_W, BACK_H);
             let can_install = !done && !browser.busy;
+            let btn_visible = iy >= py && iy + BACK_H <= py + ph;
             let rect = [ix as f32, iy as f32, INSTALL_W as f32, BACK_H as f32];
             crate::widgets::widget_cursor(hovered, can_install);
-            crate::widgets::record(&label.plain(), rect, can_install);
-            if can_install {
-                crate::widgets::target(rect);
+            if btn_visible {
+                crate::widgets::record(&label.plain(), rect, can_install);
+                if can_install {
+                    crate::widgets::target(rect);
+                }
             }
             let face = if done {
                 INSTALLED_GREEN
@@ -1579,6 +1634,26 @@ impl PackScreen {
                 ix + (INSTALL_W - lw) / 2,
                 iy + (BACK_H - 8) / 2,
                 0,
+            );
+        }
+        out.push(Draw::NoScissor);
+        if max_scroll > 0 {
+            let content_h = self.browser_content_height().max(1);
+            let bar_x = px + pw - 5;
+            let thumb_h = ((ph as f32 * ph as f32) / content_h as f32)
+                .round()
+                .clamp(20.0, ph as f32) as i32;
+            let scroll = self.browser_scroll.clamp(0.0, max_scroll as f64) as f32;
+            let travel = (ph - thumb_h).max(1);
+            let thumb_y = py + ((scroll / max_scroll as f32) * travel as f32).round() as i32;
+            d::fill(out, bar_x, py, bar_x + 4, py + ph, 0x60_00_00_00u32 as i32);
+            d::fill(
+                out,
+                bar_x,
+                thumb_y,
+                bar_x + 4,
+                thumb_y + thumb_h,
+                0xFF_6A_74_92u32 as i32,
             );
         }
     }
@@ -1641,6 +1716,7 @@ impl PackScreen {
             let hover = d::inside(mouse, bx, by, 150, 20);
             // The cursor follows the mouse; the highlight also keyboard focus.
             crate::widgets::widget_cursor(hover, true);
+            crate::widgets::target([bx as f32, by as f32, 150.0, 20.0]);
             if i == 1 && self.browser.is_none() {
                 crate::widgets::declare_action(
                     crate::widgets::Action::Done,

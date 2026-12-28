@@ -533,6 +533,9 @@ impl IFrameworkView_Impl for WinitView_Impl {
                 move |_, args| {
                     if let Some(a) = args.as_ref() {
                         if let Ok(vk) = a.VirtualKey() {
+                            if is_uwp_gamepad_virtual_key(vk) {
+                                return Ok(());
+                            }
                             let status = a.KeyStatus().ok();
                             let scan_code = status.as_ref().map(|k| k.ScanCode).unwrap_or(0);
                             let is_extended =
@@ -576,6 +579,9 @@ impl IFrameworkView_Impl for WinitView_Impl {
                 move |_, args| {
                     if let Some(a) = args.as_ref() {
                         if let Ok(vk) = a.VirtualKey() {
+                            if is_uwp_gamepad_virtual_key(vk) {
+                                return Ok(());
+                            }
                             let status = a.KeyStatus().ok();
                             let scan_code = status.as_ref().map(|k| k.ScanCode).unwrap_or(0);
                             let is_extended =
@@ -1094,6 +1100,17 @@ fn make_key_event(
             text_with_all_modifiers: None,
         },
     }
+}
+
+/// Xbox UWP `CoreWindow` synthesizes `KeyDown`/`KeyUp` (with OS auto-repeat) for
+/// Xbox controller buttons, triggers, D-pad, and thumbstick directions
+/// (`VirtualKey::GamepadA` = 195..=`GamepadRightThumbstickLeft` = 218) as well as
+/// UI navigation keys (`VirtualKey::NavigationView` = 136..=`NavigationCancel` = 143).
+/// Physical USB keyboard keys (A–Z, 0–9, F1–F12, arrows 37..=40, Enter/Escape/Space,
+/// modifiers, numpad, and OEM keys 0xBA..=0xC0 / 0xDB..=0xDE) are all outside these ranges.
+#[inline]
+fn is_uwp_gamepad_virtual_key(vk: VirtualKey) -> bool {
+    matches!(vk.0, 136..=143 | 195..=218)
 }
 
 fn map_virtual_key(vk: VirtualKey, scan_code: u32, is_extended: bool) -> (PhysicalKey, Key, KeyLocation) {

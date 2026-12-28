@@ -13,6 +13,7 @@ use winit::event::MouseButton;
 #[cfg(target_abi = "uwp")]
 struct UwpPadPoller {
     prev_mask: u32,
+    stick_dir: Option<horizon_client::gamepad::Button>,
     repeat_dir: Option<(horizon_client::gamepad::Button, Instant, bool)>,
 }
 
@@ -21,6 +22,7 @@ impl UwpPadPoller {
     fn new() -> Self {
         Self {
             prev_mask: 0,
+            stick_dir: None,
             repeat_dir: None,
         }
     }
@@ -94,16 +96,16 @@ impl UwpPadPoller {
                 stick_y = ly;
             }
         }
-        // Left stick digital directions (threshold 0.55).
-        if stick_y > 0.55 {
-            mask |= 1 << 4;
-        } else if stick_y < -0.55 {
-            mask |= 1 << 5;
-        }
-        if stick_x < -0.55 {
-            mask |= 1 << 6;
-        } else if stick_x > 0.55 {
-            mask |= 1 << 7;
+        // Dominant-axis left-stick digital direction with hysteresis (avoids simultaneous diagonal steps).
+        let stick = horizon_client::gamepad::radial([stick_x, stick_y], 0.15);
+        self.stick_dir =
+            horizon_client::gamepad::stick_direction_held(stick, 0.55, self.stick_dir);
+        match self.stick_dir {
+            Some(Button::DPadUp) => mask |= 1 << 4,
+            Some(Button::DPadDown) => mask |= 1 << 5,
+            Some(Button::DPadLeft) => mask |= 1 << 6,
+            Some(Button::DPadRight) => mask |= 1 << 7,
+            _ => {}
         }
 
         let newly_pressed = mask & !self.prev_mask;

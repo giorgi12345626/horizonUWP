@@ -10096,7 +10096,10 @@ impl Game<'_> {
     fn handle_window_event_inner(&mut self, event_loop: &dyn EventLoopCtl, mut event: WindowEvent) {
         let pressed = match &event {
             WindowEvent::KeyboardInput { event, .. } => {
-                event.state == ElementState::Pressed && !event.repeat
+                event.state == ElementState::Pressed
+                    && !event.repeat
+                    && !(matches!(event.physical_key, PhysicalKey::Unidentified(_))
+                        && event.text.is_none())
             }
             WindowEvent::MouseInput { state, .. } => *state == ElementState::Pressed,
             _ => false,
@@ -10174,6 +10177,8 @@ impl Game<'_> {
         if let WindowEvent::KeyboardInput { event, .. } = &event
             && event.state == ElementState::Pressed
             && !event.repeat
+            && !(matches!(event.physical_key, PhysicalKey::Unidentified(_))
+                && event.text.is_none())
             && !matches!(
                 event.physical_key,
                 PhysicalKey::Code(

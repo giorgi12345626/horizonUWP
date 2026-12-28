@@ -30,6 +30,25 @@ const LAST_STOP: Duration = Duration::from_millis(200);
 #[cfg_attr(target_abi = "uwp", allow(dead_code))]
 const SILENCE: Duration = Duration::from_secs(2);
 
+/// Timed 4-motor vibration state for direct WinRT `Gamepad::SetVibration` on Xbox UWP.
+#[cfg(target_abi = "uwp")]
+#[derive(Default)]
+struct UwpRumble {
+    steps: std::collections::VecDeque<(windows::Gaming::Input::GamepadVibration, Duration)>,
+    until: Option<Instant>,
+    pad: Option<windows::Gaming::Input::Gamepad>,
+}
+
+#[cfg(target_abi = "uwp")]
+fn uwp_vibration(m: xbox::Motors) -> windows::Gaming::Input::GamepadVibration {
+    windows::Gaming::Input::GamepadVibration {
+        LeftMotor: f64::from(m.strong) / 255.0,
+        RightMotor: f64::from(m.weak) / 255.0,
+        LeftTrigger: f64::from(m.left_trigger) / 255.0,
+        RightTrigger: f64::from(m.right_trigger) / 255.0,
+    }
+}
+
 /// The controllers gilrs sees and the pads' own outputs.
 #[derive(Default)]
 pub(super) struct Devices {
@@ -90,15 +109,18 @@ pub(super) struct Devices {
     gc_playing: bool,
     /// The registered fallback pad backend (the platform's GameController reader).
     fallback: Option<&'static dyn gamepad::fallback::FallbackBackend>,
-    /// Active controller slot index for direct per-frame Windows.Gaming.Input reads on UWP.
+    /// Active WinRT `Gamepad` handle for direct per-frame Windows.Gaming.Input reads on UWP.
     #[cfg(target_abi = "uwp")]
-    uwp_active_idx: usize,
-    /// Number of connected WGI gamepads seen on the previous UWP poll.
+    uwp_active: Option<windows::Gaming::Input::Gamepad>,
+    /// Connected WinRT `Gamepad` handles seen on the previous UWP poll.
     #[cfg(target_abi = "uwp")]
-    uwp_connected: usize,
+    uwp_known: Vec<windows::Gaming::Input::Gamepad>,
     /// Whether the first UWP WGI controller input has been logged.
     #[cfg(target_abi = "uwp")]
     uwp_heard: bool,
+    /// Timed 4-motor vibration state driven directly via WinRT `Gamepad::SetVibration`.
+    #[cfg(target_abi = "uwp")]
+    uwp_rumble: UwpRumble,
 }
 
 /// `pad status`'s line for a controller. `uuid` is the id an SDL mapping row starts with, so a
@@ -212,6 +234,82 @@ fn log_first_input(heard: &mut Vec<gilrs::GamepadId>, id: gilrs::GamepadId, pad:
 }
 
 impl Devices {
+    /// Zero and clear any active WinRT WGI vibration on UWP.
+    #[cfg(target_abi = "uwp")]
+    fn stop_uwp_rumble(&mut self) {
+        if let Some(pad) = self.uwp_rumble.pad.take() {
+            let _ = pad.SetVibration(windows::Gaming::Input::GamepadVibration::default());
+        }
+        self.uwp_rumble.steps.clear();
+        self.uwp_rumble.until = None;
+    }
+
+    /// Start a timed 4-motor WinRT WGI vibration sequence on `pad`.
+    #[cfg(target_abi = "uwp")]
+    fn play_uwp_rumble(
+        &mut self,
+        pad: &windows::Gaming::Input::Gamepad,
+        mut steps: std::collections::VecDeque<(windows::Gaming::Input::GamepadVibration, Duration)>,
+    ) {
+        if self.uwp_rumble.pad.as_ref().is_some_and(|cur| cur != pad) {
+            self.stop_uwp_rumble();
+        }
+        self.uwp_rumble.steps.clear();
+        self.uwp_rumble.until = None;
+        let Some((first, dur)) = steps.pop_front() else {
+            self.stop_uwp_rumble();
+            return;
+        };
+        let nonzero = first.LeftMotor > 0.0
+            || first.RightMotor > 0.0
+            || first.LeftTrigger > 0.0
+            || first.RightTrigger > 0.0;
+        if !nonzero && steps.is_empty() {
+            self.stop_uwp_rumble();
+            return;
+        }
+        if pad.SetVibration(first).is_ok() {
+            self.uwp_rumble.pad = Some(pad.clone());
+            self.uwp_rumble.steps = steps;
+            self.uwp_rumble.until = Some(Instant::now() + dur);
+        } else {
+            self.uwp_rumble.pad = None;
+        }
+    }
+
+    /// Advance or stop the active WinRT WGI vibration sequence each frame.
+    #[cfg(target_abi = "uwp")]
+    fn tick_uwp_rumble(&mut self, allow: bool) {
+        if !allow {
+            self.stop_uwp_rumble();
+            return;
+        }
+        let Some(end) = self.uwp_rumble.until else {
+            return;
+        };
+        let now = Instant::now();
+        if now < end {
+            return;
+        }
+        let active_matches = self
+            .uwp_rumble
+            .pad
+            .as_ref()
+            .is_some_and(|p| self.uwp_active.as_ref() == Some(p));
+        if !active_matches {
+            self.stop_uwp_rumble();
+            return;
+        }
+        if let Some((next, dur)) = self.uwp_rumble.steps.pop_front()
+            && let Some(pad) = &self.uwp_rumble.pad
+            && pad.SetVibration(next).is_ok()
+        {
+            self.uwp_rumble.until = Some(now + dur);
+            return;
+        }
+        self.stop_uwp_rumble();
+    }
+
     /// The pad's own output goes (the pad did, or its link): the next one must be told what to
     /// show again.
     fn drop_xbox_output(&mut self) {
@@ -230,15 +328,16 @@ impl Devices {
             (None, None) => {
                 #[cfg(target_abi = "uwp")]
                 {
-                    (0..self.uwp_connected)
-                        .map(|i| {
+                    self.uwp_known
+                        .iter()
+                        .map(|gp| {
                             json!({
                                 "name": "Xbox Controller",
                                 "vendor": xbox::MICROSOFT,
                                 "product": 0x0b12u16,
                                 "mapping_source": "wgi",
                                 "uuid": "",
-                                "active": i == self.uwp_active_idx,
+                                "active": self.uwp_active.as_ref().is_some_and(|a| a == gp),
                             })
                         })
                         .collect()
@@ -496,11 +595,17 @@ impl Pads {
         self.devices.opened = Some(Instant::now());
         #[cfg(target_abi = "uwp")]
         {
-            let count = windows::Gaming::Input::Gamepad::Gamepads()
-                .ok()
-                .and_then(|list| list.Size().ok())
-                .unwrap_or(0) as usize;
-            self.devices.uwp_connected = count;
+            let mut initial = Vec::new();
+            if let Ok(list) = windows::Gaming::Input::Gamepad::Gamepads() {
+                let count = list.Size().unwrap_or(0);
+                for i in 0..count {
+                    if let Ok(gp) = list.GetAt(i) {
+                        initial.push(gp);
+                    }
+                }
+            }
+            let count = initial.len();
+            self.devices.uwp_known = initial;
             log::info!("Controller reader started (UWP direct WGI): {count} connected");
             return;
         }
@@ -547,8 +652,9 @@ impl Pads {
             self.devices.shown = None;
             #[cfg(target_abi = "uwp")]
             {
-                self.devices.uwp_active_idx = 0;
-                self.devices.uwp_connected = 0;
+                self.devices.stop_uwp_rumble();
+                self.devices.uwp_active = None;
+                self.devices.uwp_known.clear();
                 self.devices.uwp_heard = false;
             }
         }
@@ -571,39 +677,69 @@ impl Pads {
         let Ok(list) = Gamepad::Gamepads() else {
             return PadState::default();
         };
-        let count = list.Size().unwrap_or(0) as usize;
-        let prev_count = self.devices.uwp_connected;
-        if count > prev_count {
-            for _ in prev_count..count {
+        let count = list.Size().unwrap_or(0);
+        let mut pads = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            if let Ok(gp) = list.GetAt(i) {
+                pads.push(gp);
+            }
+        }
+
+        let mut added = 0usize;
+        for gp in &pads {
+            if !self.devices.uwp_known.iter().any(|known| known == gp) {
+                added += 1;
                 self.connections
                     .push(Connection::Connected(GlyphStyle::Xbox));
             }
-            log::info!("Controller connected (UWP direct WGI): {count} total");
-        } else if count < prev_count {
-            let active_gone = self.devices.uwp_active_idx >= count;
-            for _ in count..prev_count {
-                self.connections.push(Connection::Disconnected {
-                    active: active_gone,
-                });
-            }
-            log::info!("Controller disconnected (UWP direct WGI): {count} total");
-            if active_gone {
-                self.devices.uwp_active_idx = 0;
-                self.seen = gamepad::Seen::broken();
-                self.menu.armed = None;
-                self.radial.cancel();
-                self.menu.stop_craft();
+        }
+        if added > 0 {
+            log::info!(
+                "Controller connected (UWP direct WGI): +{added} ({} total)",
+                pads.len()
+            );
+        }
+
+        let mut removed = 0usize;
+        let mut active_gone = false;
+        for old in &self.devices.uwp_known {
+            if !pads.iter().any(|gp| gp == old) {
+                removed += 1;
+                let was_active = self.devices.uwp_active.as_ref() == Some(old);
+                if was_active {
+                    active_gone = true;
+                }
+                self.connections
+                    .push(Connection::Disconnected { active: was_active });
             }
         }
-        self.devices.uwp_connected = count;
+        if removed > 0 {
+            log::info!(
+                "Controller disconnected (UWP direct WGI): -{removed} ({} total)",
+                pads.len()
+            );
+        }
+        if !active_gone
+            && let Some(active) = &self.devices.uwp_active
+            && !pads.iter().any(|gp| gp == active)
+        {
+            active_gone = true;
+        }
+        if active_gone {
+            self.devices.stop_uwp_rumble();
+            self.devices.uwp_active = None;
+            self.seen = gamepad::Seen::broken();
+            self.menu.drop_held();
+            self.radial.cancel();
+        }
+        self.devices.uwp_known = pads;
 
-        if count == 0 {
+        if self.devices.uwp_known.is_empty() {
             self.device = None;
             return PadState::default();
         }
 
-        let read_slot = |idx: usize| -> Option<PadState> {
-            let gp = list.GetAt(idx as u32).ok()?;
+        let read_pad = |gp: &Gamepad| -> Option<PadState> {
             let r = gp.GetCurrentReading().ok()?;
             let mut s = PadState::default();
             let b = r.Buttons;
@@ -656,34 +792,45 @@ impl Pads {
                 || s.right[0].hypot(s.right[1]) > 0.35
         };
 
-        let active_idx = self.devices.uwp_active_idx.min(count - 1);
-        let mut chosen_idx = active_idx;
-        let mut chosen = read_slot(active_idx).unwrap_or_default();
+        let prev_active = self.devices.uwp_active.clone();
+        let mut chosen_gp = prev_active
+            .as_ref()
+            .filter(|a| self.devices.uwp_known.iter().any(|gp| gp == *a))
+            .cloned()
+            .unwrap_or_else(|| self.devices.uwp_known[0].clone());
+        let mut chosen = read_pad(&chosen_gp).unwrap_or_default();
 
-        if !is_touched(&chosen) && count > 1 {
-            for idx in 0..count {
-                if idx == active_idx {
+        if !is_touched(&chosen) && self.devices.uwp_known.len() > 1 {
+            for candidate_gp in &self.devices.uwp_known {
+                if candidate_gp == &chosen_gp {
                     continue;
                 }
-                if let Some(candidate) = read_slot(idx)
+                if let Some(candidate) = read_pad(candidate_gp)
                     && is_touched(&candidate)
                 {
-                    chosen_idx = idx;
+                    chosen_gp = candidate_gp.clone();
                     chosen = candidate;
                     break;
                 }
             }
         }
 
-        if chosen_idx != self.devices.uwp_active_idx {
-            self.devices.uwp_active_idx = chosen_idx;
+        if prev_active.as_ref().is_some_and(|prev| prev != &chosen_gp) {
+            self.devices.stop_uwp_rumble();
             self.seen = gamepad::Seen::broken();
             self.menu.drop_held();
             self.radial.cancel();
         }
+        self.devices.uwp_active = Some(chosen_gp.clone());
 
         if !self.devices.uwp_heard && is_touched(&chosen) {
             self.devices.uwp_heard = true;
+            let chosen_idx = self
+                .devices
+                .uwp_known
+                .iter()
+                .position(|gp| gp == &chosen_gp)
+                .unwrap_or(0);
             log::info!(
                 "Controller first input (UWP direct WGI, slot {chosen_idx}): left=({:.2}, {:.2}), right=({:.2}, {:.2}), triggers=({:.2}, {:.2}), buttons=0x{:x}",
                 chosen.left[0],
@@ -715,16 +862,19 @@ impl Pads {
     /// Xbox pointer-mode synthetic wheel events even before the current frame's poll).
     #[cfg(target_abi = "uwp")]
     pub(super) fn uwp_right_stick_deflected(&self, deadzone: f32) -> bool {
-        let Ok(list) = windows::Gaming::Input::Gamepad::Gamepads() else {
-            return false;
-        };
-        let count = list.Size().unwrap_or(0);
-        if count == 0 {
-            return false;
-        }
-        let idx = (self.devices.uwp_active_idx as u32).min(count - 1);
-        let Ok(gp) = list.GetAt(idx) else {
-            return false;
+        let gp = if let Some(active) = &self.devices.uwp_active {
+            active.clone()
+        } else {
+            let Ok(list) = windows::Gaming::Input::Gamepad::Gamepads() else {
+                return false;
+            };
+            if list.Size().unwrap_or(0) == 0 {
+                return false;
+            }
+            let Ok(first) = list.GetAt(0) else {
+                return false;
+            };
+            first
         };
         let Ok(r) = gp.GetCurrentReading() else {
             return false;
@@ -1511,6 +1661,8 @@ impl Game<'_> {
         self.pad.devices.shown = None;
         self.pad.devices.vibration_off = true;
         self.pad.devices.rumbles.stop(|_| true);
+        #[cfg(target_abi = "uwp")]
+        self.pad.devices.stop_uwp_rumble();
     }
 
     /// After each poll: a pad's own output opens once this window has the pad in hand, then
@@ -1536,6 +1688,13 @@ impl Game<'_> {
         self.pad.devices.vibration_off = !self.settings.controller.vibration;
         if self.pad.devices.vibration_off {
             self.pad.devices.rumbles.stop(|_| true);
+        }
+        #[cfg(target_abi = "uwp")]
+        {
+            let allow = self.settings.controller.vibration
+                && self.pad_has_window()
+                && self.pad.devices.uwp_active.is_some();
+            self.pad.devices.tick_uwp_rumble(allow);
         }
     }
 
@@ -1731,6 +1890,8 @@ impl Game<'_> {
         self.pad.devices.output = None;
         self.pad.devices.drop_xbox_output();
         self.pad.devices.rumbles.clear();
+        #[cfg(target_abi = "uwp")]
+        self.pad.devices.stop_uwp_rumble();
         // Splitscreen's router waits once, for all its players.
         if self.pad.feed.is_none() {
             horizon_dualsense::finish(LAST_STOP);
@@ -1811,6 +1972,25 @@ impl Game<'_> {
                 vibration,
                 impulse,
             ));
+            return;
+        }
+        #[cfg(target_abi = "uwp")]
+        if let Some(pad) = self.pad.devices.uwp_active.clone() {
+            if !self.settings.controller.vibration || !self.pad_has_window() {
+                self.pad.devices.stop_uwp_rumble();
+                return;
+            }
+            describe("UWP WGI 4-motor vibration");
+            let steps = xbox_steps(
+                rumble,
+                self.settings.controller.impulse_triggers,
+                vibration,
+                impulse,
+            )
+            .into_iter()
+            .map(|(motors, dur)| (uwp_vibration(motors), dur))
+            .collect();
+            self.pad.devices.play_uwp_rumble(&pad, steps);
             return;
         }
         // Splitscreen's router holds the only reader, and plays this after the player's turn.

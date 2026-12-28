@@ -129,10 +129,17 @@ fn choice_description(opt: Opt, pad: &PadSettings) -> Option<&'static str> {
             }
         }
         Opt::PadKeyboard => match pad.keyboard {
+            #[cfg(target_abi = "uwp")]
+            gamepad::TextKeyboard::Auto
+            | gamepad::TextKeyboard::Horizon
+            | gamepad::TextKeyboard::Steam => "Always opens Horizon's keyboard.",
+            #[cfg(not(target_abi = "uwp"))]
             gamepad::TextKeyboard::Auto => {
                 "Opens Steam's keyboard on a Steam Deck under Steam, and Horizon's otherwise."
             }
+            #[cfg(not(target_abi = "uwp"))]
             gamepad::TextKeyboard::Horizon => "Always opens Horizon's keyboard.",
+            #[cfg(not(target_abi = "uwp"))]
             gamepad::TextKeyboard::Steam => {
                 "Opens Steam's keyboard when Steam started the game, and Horizon's otherwise."
             }
@@ -1184,7 +1191,7 @@ mod tests {
             (Opt::PadGameplayGuide, 3),
             (Opt::PadGlyphs, 4),
             (Opt::PadNintendoButtons, 2),
-            (Opt::PadKeyboard, 3),
+            (Opt::PadKeyboard, if cfg!(target_abi = "uwp") { 2 } else { 3 }),
             (Opt::PadLightbar, 3),
             (Opt::PadRadialMode, 2),
             (Opt::PadRadialStick, 3),

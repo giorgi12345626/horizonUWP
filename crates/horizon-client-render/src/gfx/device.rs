@@ -44,6 +44,8 @@ pub(crate) fn instance_descriptor(
     if dx12 {
         let home = crate::logging::game_home();
         wgpu::hal::dx12::disk_cache::set_file(dx12_shader_cache(&home));
+        // Xbox UWP (`SraKmd_arden`) removes the DX12 device (`0x887A0005`) on `GetCachedBlob()`.
+        #[cfg(not(target_abi = "uwp"))]
         wgpu::hal::dx12::disk_cache::set_pso_file(dx12_pso_cache(&home));
     }
     if !cfg!(debug_assertions) && !dx12 {

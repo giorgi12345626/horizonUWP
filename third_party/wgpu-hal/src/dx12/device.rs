@@ -135,6 +135,7 @@ impl super::Device {
             None
         };
 
+        #[cfg(not(target_abi = "uwp"))]
         let pso_adapter_hash = {
             let mut h = super::disk_cache::Hasher128::new();
             h.update_str("hz-dx12-adapter-v1");
@@ -249,6 +250,7 @@ impl super::Device {
             mem_allocator,
             compiler_container,
             shader_cache: Default::default(),
+            #[cfg(not(target_abi = "uwp"))]
             pso_adapter_hash,
             counters: Default::default(),
             limits: limits.clone(),
@@ -1569,6 +1571,7 @@ impl crate::Device for super::Device {
             &[],
             Direct3D12::D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
         )?);
+        #[cfg(not(target_abi = "uwp"))]
         let root_signature_hash = super::disk_cache::hash_bytes(unsafe { blob.as_slice() });
 
         let raw = unsafe {
@@ -1658,6 +1661,7 @@ impl crate::Device for super::Device {
         Ok(super::PipelineLayout {
             shared: super::PipelineLayoutShared {
                 signature: Some(raw),
+                #[cfg(not(target_abi = "uwp"))]
                 root_signature_hash,
                 total_root_elements: parameters.len() as super::RootIndex,
                 special_constants,
@@ -2274,9 +2278,10 @@ impl crate::Device for super::Device {
             mesh_shader: Default::default(),
         };
         let mut input_element_descs = Vec::new();
-        let mut blob_vs = None;
-        let mut blob_ts = None;
-        let mut blob_ms = None;
+        #[cfg(target_abi = "uwp")]
+        let (blob_vs, blob_ts, blob_ms);
+        #[cfg(not(target_abi = "uwp"))]
+        let (mut blob_vs, mut blob_ts, mut blob_ms) = (None, None, None);
         let mut vertex_strides = [None; crate::MAX_VERTEX_BUFFERS];
         match &desc.vertex_processor {
             &crate::VertexProcessor::Standard {
@@ -2385,159 +2390,184 @@ impl crate::Device for super::Device {
                 stream_desc.mesh_shader = blob_ms.as_ref().unwrap().create_native_shader();
             }
         };
-        let pso_key = if super::disk_cache::pso_cache_enabled() {
-            let mut h = super::disk_cache::Hasher128::new();
-            h.update_str("hz-dx12-gpso-v1");
-            h.update_u128(self.pso_adapter_hash);
-            h.update_u128(desc.layout.shared.root_signature_hash);
-            for stage_blob in [
-                blob_vs.as_ref(),
-                blob_fs.as_ref(),
-                blob_ts.as_ref(),
-                blob_ms.as_ref(),
-            ] {
-                match stage_blob {
-                    Some(shader) => {
-                        h.update_bool(true);
-                        h.update_bytes(shader.bytes());
-                    }
-                    None => h.update_bool(false),
-                }
-            }
-            h.update_i32(rasterizer_state.FillMode.0);
-            h.update_i32(rasterizer_state.CullMode.0);
-            h.update_i32(rasterizer_state.FrontCounterClockwise.0);
-            h.update_i32(rasterizer_state.DepthBias);
-            h.update_f32(rasterizer_state.DepthBiasClamp);
-            h.update_f32(rasterizer_state.SlopeScaledDepthBias);
-            h.update_i32(rasterizer_state.DepthClipEnable.0);
-            h.update_i32(rasterizer_state.MultisampleEnable.0);
-            h.update_u32(rasterizer_state.ForcedSampleCount);
-            h.update_i32(rasterizer_state.AntialiasedLineEnable.0);
-            h.update_i32(rasterizer_state.ConservativeRaster.0);
-            h.update_i32(blend_state.AlphaToCoverageEnable.0);
-            h.update_i32(blend_state.IndependentBlendEnable.0);
-            for rt in &blend_state.RenderTarget {
-                h.update_i32(rt.BlendEnable.0);
-                h.update_i32(rt.LogicOpEnable.0);
-                h.update_i32(rt.SrcBlend.0);
-                h.update_i32(rt.DestBlend.0);
-                h.update_i32(rt.BlendOp.0);
-                h.update_i32(rt.SrcBlendAlpha.0);
-                h.update_i32(rt.DestBlendAlpha.0);
-                h.update_i32(rt.BlendOpAlpha.0);
-                h.update_i32(rt.LogicOp.0);
-                h.update_u8(rt.RenderTargetWriteMask);
-            }
-            h.update_i32(depth_stencil_state.DepthEnable.0);
-            h.update_i32(depth_stencil_state.DepthWriteMask.0);
-            h.update_i32(depth_stencil_state.DepthFunc.0);
-            h.update_i32(depth_stencil_state.StencilEnable.0);
-            h.update_u8(depth_stencil_state.StencilReadMask);
-            h.update_u8(depth_stencil_state.StencilWriteMask);
-            for face in [
-                &depth_stencil_state.FrontFace,
-                &depth_stencil_state.BackFace,
-            ] {
-                h.update_i32(face.StencilFailOp.0);
-                h.update_i32(face.StencilDepthFailOp.0);
-                h.update_i32(face.StencilPassOp.0);
-                h.update_i32(face.StencilFunc.0);
-            }
-            h.update_i32(topology_class.0);
-            h.update_u32(stream_desc.rtv_formats.NumRenderTargets);
-            for fmt in &stream_desc.rtv_formats.RTFormats {
-                h.update_i32(fmt.0);
-            }
-            h.update_i32(dsv_format.0);
-            h.update_u32(sample_desc.Count);
-            h.update_u32(sample_desc.Quality);
-            h.update_u32(stream_desc.sample_mask);
-            h.update_u32(stream_desc.node_mask);
-            h.update_i32(flags.0);
-            h.update_u32(view_instancing_slice.len() as u32);
-            for vi in view_instancing_slice {
-                h.update_u32(vi.ViewportArrayIndex);
-                h.update_u32(vi.RenderTargetArrayIndex);
-            }
-            h.update_u32(input_element_descs.len() as u32);
-            for el in &input_element_descs {
-                h.update_u32(el.SemanticIndex);
-                h.update_i32(el.Format.0);
-                h.update_u32(el.InputSlot);
-                h.update_u32(el.AlignedByteOffset);
-                h.update_i32(el.InputSlotClass.0);
-                h.update_u32(el.InstanceDataStepRate);
-            }
-            h.update_i32(stream_desc.index_buffer_strip_cut_value.0);
-            Some(h.finish_128())
-        } else {
-            None
-        };
-
-        let mut create_graphics_pso =
-            |cached: Direct3D12::D3D12_CACHED_PIPELINE_STATE| -> windows::core::Result<Direct3D12::ID3D12PipelineState> {
-                stream_desc.cached_pso = cached;
-                // If stream descriptors are available, use them as they are more flexible.
-                if let Ok(device) = self.raw.cast::<Direct3D12::ID3D12Device2>() {
-                    let mut stream = stream_desc.to_stream();
-                    unsafe {
-                        profiling::scope!("ID3D12Device2::CreatePipelineState");
-                        stream.create_pipeline_state(&device)
-                    }
-                } else {
-                    unsafe {
-                        // Safety: `stream_desc` entirely outlives the `desc`.
-                        let desc = stream_desc.to_graphics_pipeline_descriptor();
-                        self.raw.CreateGraphicsPipelineState(&desc)
-                    }
-                }
-            };
-
-        let (raw, pso_hit): (Direct3D12::ID3D12PipelineState, bool) =
-            if let Some((key, cached_blob)) =
-                pso_key.and_then(|k| super::disk_cache::get_pso(k).map(|b| (k, b)))
-            {
-                let cached = Direct3D12::D3D12_CACHED_PIPELINE_STATE {
-                    pCachedBlob: cached_blob.as_ptr().cast(),
-                    CachedBlobSizeInBytes: cached_blob.len(),
-                };
-                match create_graphics_pso(cached) {
-                    Ok(pso) => (pso, true),
-                    Err(err) => {
-                        log::debug!(
-                            "DX12 graphics PSO cache rejected ({err}); retrying without cached blob"
-                        );
-                        super::disk_cache::invalidate_pso(key);
-                        let pso = create_graphics_pso(
-                            Direct3D12::D3D12_CACHED_PIPELINE_STATE::default(),
-                        )
-                        .map_err(|err| {
-                            crate::PipelineError::Linkage(shader_stages, err.to_string())
-                        })?;
-                        (pso, false)
-                    }
+        #[cfg(target_abi = "uwp")]
+        let raw: Direct3D12::ID3D12PipelineState = {
+            // Xbox UWP (`SraKmd_arden`) removes the DX12 device (`0x887A0005`) on
+            // `ID3D12PipelineState::GetCachedBlob()`; always pass `CachedPSO = null` on UWP.
+            let _ = &stream_desc;
+            let result = if let Ok(device) = self.raw.cast::<Direct3D12::ID3D12Device2>() {
+                let mut stream = stream_desc.to_stream();
+                unsafe {
+                    profiling::scope!("ID3D12Device2::CreatePipelineState");
+                    stream.create_pipeline_state(&device)
                 }
             } else {
-                let pso =
-                    create_graphics_pso(Direct3D12::D3D12_CACHED_PIPELINE_STATE::default())
-                        .map_err(|err| {
-                            crate::PipelineError::Linkage(shader_stages, err.to_string())
-                        })?;
-                (pso, false)
+                unsafe {
+                    // Safety: `stream_desc` entirely outlives the `desc`.
+                    let desc = stream_desc.to_graphics_pipeline_descriptor();
+                    self.raw.CreateGraphicsPipelineState(&desc)
+                }
+            };
+            result.map_err(|err| crate::PipelineError::Linkage(shader_stages, err.to_string()))?
+        };
+
+        #[cfg(not(target_abi = "uwp"))]
+        let raw: Direct3D12::ID3D12PipelineState = {
+            let pso_key = if super::disk_cache::pso_cache_enabled() {
+                let mut h = super::disk_cache::Hasher128::new();
+                h.update_str("hz-dx12-gpso-v1");
+                h.update_u128(self.pso_adapter_hash);
+                h.update_u128(desc.layout.shared.root_signature_hash);
+                for stage_blob in [
+                    blob_vs.as_ref(),
+                    blob_fs.as_ref(),
+                    blob_ts.as_ref(),
+                    blob_ms.as_ref(),
+                ] {
+                    match stage_blob {
+                        Some(shader) => {
+                            h.update_bool(true);
+                            h.update_bytes(shader.bytes());
+                        }
+                        None => h.update_bool(false),
+                    }
+                }
+                h.update_i32(rasterizer_state.FillMode.0);
+                h.update_i32(rasterizer_state.CullMode.0);
+                h.update_i32(rasterizer_state.FrontCounterClockwise.0);
+                h.update_i32(rasterizer_state.DepthBias);
+                h.update_f32(rasterizer_state.DepthBiasClamp);
+                h.update_f32(rasterizer_state.SlopeScaledDepthBias);
+                h.update_i32(rasterizer_state.DepthClipEnable.0);
+                h.update_i32(rasterizer_state.MultisampleEnable.0);
+                h.update_u32(rasterizer_state.ForcedSampleCount);
+                h.update_i32(rasterizer_state.AntialiasedLineEnable.0);
+                h.update_i32(rasterizer_state.ConservativeRaster.0);
+                h.update_i32(blend_state.AlphaToCoverageEnable.0);
+                h.update_i32(blend_state.IndependentBlendEnable.0);
+                for rt in &blend_state.RenderTarget {
+                    h.update_i32(rt.BlendEnable.0);
+                    h.update_i32(rt.LogicOpEnable.0);
+                    h.update_i32(rt.SrcBlend.0);
+                    h.update_i32(rt.DestBlend.0);
+                    h.update_i32(rt.BlendOp.0);
+                    h.update_i32(rt.SrcBlendAlpha.0);
+                    h.update_i32(rt.DestBlendAlpha.0);
+                    h.update_i32(rt.BlendOpAlpha.0);
+                    h.update_i32(rt.LogicOp.0);
+                    h.update_u8(rt.RenderTargetWriteMask);
+                }
+                h.update_i32(depth_stencil_state.DepthEnable.0);
+                h.update_i32(depth_stencil_state.DepthWriteMask.0);
+                h.update_i32(depth_stencil_state.DepthFunc.0);
+                h.update_i32(depth_stencil_state.StencilEnable.0);
+                h.update_u8(depth_stencil_state.StencilReadMask);
+                h.update_u8(depth_stencil_state.StencilWriteMask);
+                for face in [
+                    &depth_stencil_state.FrontFace,
+                    &depth_stencil_state.BackFace,
+                ] {
+                    h.update_i32(face.StencilFailOp.0);
+                    h.update_i32(face.StencilDepthFailOp.0);
+                    h.update_i32(face.StencilPassOp.0);
+                    h.update_i32(face.StencilFunc.0);
+                }
+                h.update_i32(topology_class.0);
+                h.update_u32(stream_desc.rtv_formats.NumRenderTargets);
+                for fmt in &stream_desc.rtv_formats.RTFormats {
+                    h.update_i32(fmt.0);
+                }
+                h.update_i32(dsv_format.0);
+                h.update_u32(sample_desc.Count);
+                h.update_u32(sample_desc.Quality);
+                h.update_u32(stream_desc.sample_mask);
+                h.update_u32(stream_desc.node_mask);
+                h.update_i32(flags.0);
+                h.update_u32(view_instancing_slice.len() as u32);
+                for vi in view_instancing_slice {
+                    h.update_u32(vi.ViewportArrayIndex);
+                    h.update_u32(vi.RenderTargetArrayIndex);
+                }
+                h.update_u32(input_element_descs.len() as u32);
+                for el in &input_element_descs {
+                    h.update_u32(el.SemanticIndex);
+                    h.update_i32(el.Format.0);
+                    h.update_u32(el.InputSlot);
+                    h.update_u32(el.AlignedByteOffset);
+                    h.update_i32(el.InputSlotClass.0);
+                    h.update_u32(el.InstanceDataStepRate);
+                }
+                h.update_i32(stream_desc.index_buffer_strip_cut_value.0);
+                Some(h.finish_128())
+            } else {
+                None
             };
 
-        if !pso_hit {
-            if let Some(key) = pso_key {
-                if let Ok(blob) = unsafe { raw.GetCachedBlob() } {
-                    let blob = D3DBlob(blob);
-                    let bytes = unsafe { blob.as_slice() };
-                    if !bytes.is_empty() {
-                        super::disk_cache::put_pso(key, bytes);
+            let mut create_graphics_pso =
+                |cached: Direct3D12::D3D12_CACHED_PIPELINE_STATE| -> windows::core::Result<Direct3D12::ID3D12PipelineState> {
+                    stream_desc.cached_pso = cached;
+                    // If stream descriptors are available, use them as they are more flexible.
+                    if let Ok(device) = self.raw.cast::<Direct3D12::ID3D12Device2>() {
+                        let mut stream = stream_desc.to_stream();
+                        unsafe {
+                            profiling::scope!("ID3D12Device2::CreatePipelineState");
+                            stream.create_pipeline_state(&device)
+                        }
+                    } else {
+                        unsafe {
+                            // Safety: `stream_desc` entirely outlives the `desc`.
+                            let desc = stream_desc.to_graphics_pipeline_descriptor();
+                            self.raw.CreateGraphicsPipelineState(&desc)
+                        }
+                    }
+                };
+
+            let (raw, pso_hit): (Direct3D12::ID3D12PipelineState, bool) =
+                if let Some((key, cached_blob)) =
+                    pso_key.and_then(|k| super::disk_cache::get_pso(k).map(|b| (k, b)))
+                {
+                    let cached = Direct3D12::D3D12_CACHED_PIPELINE_STATE {
+                        pCachedBlob: cached_blob.as_ptr().cast(),
+                        CachedBlobSizeInBytes: cached_blob.len(),
+                    };
+                    match create_graphics_pso(cached) {
+                        Ok(pso) => (pso, true),
+                        Err(err) => {
+                            log::debug!(
+                                "DX12 graphics PSO cache rejected ({err}); retrying without cached blob"
+                            );
+                            super::disk_cache::invalidate_pso(key);
+                            let pso = create_graphics_pso(
+                                Direct3D12::D3D12_CACHED_PIPELINE_STATE::default(),
+                            )
+                            .map_err(|err| {
+                                crate::PipelineError::Linkage(shader_stages, err.to_string())
+                            })?;
+                            (pso, false)
+                        }
+                    }
+                } else {
+                    let pso =
+                        create_graphics_pso(Direct3D12::D3D12_CACHED_PIPELINE_STATE::default())
+                            .map_err(|err| {
+                                crate::PipelineError::Linkage(shader_stages, err.to_string())
+                            })?;
+                    (pso, false)
+                };
+
+            if !pso_hit {
+                if let Some(key) = pso_key {
+                    if let Ok(blob) = unsafe { raw.GetCachedBlob() } {
+                        let blob = D3DBlob(blob);
+                        let bytes = unsafe { blob.as_slice() };
+                        if !bytes.is_empty() {
+                            super::disk_cache::put_pso(key, bytes);
+                        }
                     }
                 }
             }
-        }
+            raw
+        };
 
         if let Some(label) = desc.label {
             raw.set_name(label)?;
@@ -2573,18 +2603,10 @@ impl crate::Device for super::Device {
             false,
         )?;
 
-        let pso_key = if super::disk_cache::pso_cache_enabled() {
-            let mut h = super::disk_cache::Hasher128::new();
-            h.update_str("hz-dx12-cpso-v1");
-            h.update_u128(self.pso_adapter_hash);
-            h.update_u128(desc.layout.shared.root_signature_hash);
-            h.update_bytes(blob_cs.bytes());
-            Some(h.finish_128())
-        } else {
-            None
-        };
-
-        let create_compute_pso = |cached: Direct3D12::D3D12_CACHED_PIPELINE_STATE| {
+        #[cfg(target_abi = "uwp")]
+        let raw: Direct3D12::ID3D12PipelineState = {
+            // Xbox UWP (`SraKmd_arden`) removes the DX12 device (`0x887A0005`) on
+            // `ID3D12PipelineState::GetCachedBlob()`; always pass `CachedPSO = null` on UWP.
             profiling::scope!("ID3D12Device::CreateComputePipelineState");
             unsafe {
                 self.raw.CreateComputePipelineState(
@@ -2594,61 +2616,97 @@ impl crate::Device for super::Device {
                         ),
                         CS: blob_cs.create_native_shader(),
                         NodeMask: 0,
-                        CachedPSO: cached,
+                        CachedPSO: Direct3D12::D3D12_CACHED_PIPELINE_STATE::default(),
                         Flags: Direct3D12::D3D12_PIPELINE_STATE_FLAG_NONE,
                     },
                 )
             }
+            .map_err(|err| {
+                crate::PipelineError::Linkage(wgt::ShaderStages::COMPUTE, err.to_string())
+            })?
         };
 
-        let (raw, pso_hit): (Direct3D12::ID3D12PipelineState, bool) =
-            if let Some((key, cached_blob)) =
-                pso_key.and_then(|k| super::disk_cache::get_pso(k).map(|b| (k, b)))
-            {
-                let cached = Direct3D12::D3D12_CACHED_PIPELINE_STATE {
-                    pCachedBlob: cached_blob.as_ptr().cast(),
-                    CachedBlobSizeInBytes: cached_blob.len(),
-                };
-                match create_compute_pso(cached) {
-                    Ok(pso) => (pso, true),
-                    Err(err) => {
-                        log::debug!(
-                            "DX12 compute PSO cache rejected ({err}); retrying without cached blob"
-                        );
-                        super::disk_cache::invalidate_pso(key);
-                        let pso =
-                            create_compute_pso(Direct3D12::D3D12_CACHED_PIPELINE_STATE::default())
-                                .map_err(|err| {
-                                    crate::PipelineError::Linkage(
-                                        wgt::ShaderStages::COMPUTE,
-                                        err.to_string(),
-                                    )
-                                })?;
-                        (pso, false)
-                    }
-                }
+        #[cfg(not(target_abi = "uwp"))]
+        let raw: Direct3D12::ID3D12PipelineState = {
+            let pso_key = if super::disk_cache::pso_cache_enabled() {
+                let mut h = super::disk_cache::Hasher128::new();
+                h.update_str("hz-dx12-cpso-v1");
+                h.update_u128(self.pso_adapter_hash);
+                h.update_u128(desc.layout.shared.root_signature_hash);
+                h.update_bytes(blob_cs.bytes());
+                Some(h.finish_128())
             } else {
-                let pso = create_compute_pso(Direct3D12::D3D12_CACHED_PIPELINE_STATE::default())
-                    .map_err(|err| {
-                        crate::PipelineError::Linkage(
-                            wgt::ShaderStages::COMPUTE,
-                            err.to_string(),
-                        )
-                    })?;
-                (pso, false)
+                None
             };
 
-        if !pso_hit {
-            if let Some(key) = pso_key {
-                if let Ok(blob) = unsafe { raw.GetCachedBlob() } {
-                    let blob = D3DBlob(blob);
-                    let bytes = unsafe { blob.as_slice() };
-                    if !bytes.is_empty() {
-                        super::disk_cache::put_pso(key, bytes);
+            let create_compute_pso = |cached: Direct3D12::D3D12_CACHED_PIPELINE_STATE| {
+                profiling::scope!("ID3D12Device::CreateComputePipelineState");
+                unsafe {
+                    self.raw.CreateComputePipelineState(
+                        &Direct3D12::D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                            pRootSignature: borrow_optional_interface_temporarily(
+                                &desc.layout.shared.signature,
+                            ),
+                            CS: blob_cs.create_native_shader(),
+                            NodeMask: 0,
+                            CachedPSO: cached,
+                            Flags: Direct3D12::D3D12_PIPELINE_STATE_FLAG_NONE,
+                        },
+                    )
+                }
+            };
+
+            let (raw, pso_hit): (Direct3D12::ID3D12PipelineState, bool) =
+                if let Some((key, cached_blob)) =
+                    pso_key.and_then(|k| super::disk_cache::get_pso(k).map(|b| (k, b)))
+                {
+                    let cached = Direct3D12::D3D12_CACHED_PIPELINE_STATE {
+                        pCachedBlob: cached_blob.as_ptr().cast(),
+                        CachedBlobSizeInBytes: cached_blob.len(),
+                    };
+                    match create_compute_pso(cached) {
+                        Ok(pso) => (pso, true),
+                        Err(err) => {
+                            log::debug!(
+                                "DX12 compute PSO cache rejected ({err}); retrying without cached blob"
+                            );
+                            super::disk_cache::invalidate_pso(key);
+                            let pso =
+                                create_compute_pso(Direct3D12::D3D12_CACHED_PIPELINE_STATE::default())
+                                    .map_err(|err| {
+                                        crate::PipelineError::Linkage(
+                                            wgt::ShaderStages::COMPUTE,
+                                            err.to_string(),
+                                        )
+                                    })?;
+                            (pso, false)
+                        }
+                    }
+                } else {
+                    let pso =
+                        create_compute_pso(Direct3D12::D3D12_CACHED_PIPELINE_STATE::default())
+                            .map_err(|err| {
+                                crate::PipelineError::Linkage(
+                                    wgt::ShaderStages::COMPUTE,
+                                    err.to_string(),
+                                )
+                            })?;
+                    (pso, false)
+                };
+
+            if !pso_hit {
+                if let Some(key) = pso_key {
+                    if let Ok(blob) = unsafe { raw.GetCachedBlob() } {
+                        let blob = D3DBlob(blob);
+                        let bytes = unsafe { blob.as_slice() };
+                        if !bytes.is_empty() {
+                            super::disk_cache::put_pso(key, bytes);
+                        }
                     }
                 }
             }
-        }
+            raw
+        };
 
         if let Some(label) = desc.label {
             raw.set_name(label)?;

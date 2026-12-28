@@ -472,6 +472,7 @@ pub struct Device {
     mem_allocator: Allocator,
     compiler_container: Arc<shader_compilation::CompilerContainer>,
     shader_cache: Mutex<ShaderCache>,
+    #[cfg(not(target_abi = "uwp"))]
     pso_adapter_hash: u128,
     counters: Arc<wgt::HalCounters>,
     limits: wgt::Limits,
@@ -649,6 +650,7 @@ impl PassState {
             resolves: ArrayVec::new(),
             layout: PipelineLayoutShared {
                 signature: None,
+                #[cfg(not(target_abi = "uwp"))]
                 root_signature_hash: 0,
                 total_root_elements: 0,
                 special_constants: None,
@@ -994,6 +996,7 @@ struct DynamicStorageBufferOffsets {
 struct PipelineLayoutShared {
     signature: Option<Direct3D12::ID3D12RootSignature>,
     /// Stable 128-bit hash of the serialized D3D12 root signature blob, for PSO disk cache keys.
+    #[cfg(not(target_abi = "uwp"))]
     root_signature_hash: u128,
     total_root_elements: RootIndex,
     special_constants: Option<PipelineLayoutSpecialConstants>,
@@ -1078,6 +1081,7 @@ impl CompiledShader {
     }
 
     /// The bytecode, as [`disk_cache`] keeps it.
+    #[cfg(not(target_abi = "uwp"))]
     fn bytes(&self) -> &[u8] {
         let code = self.create_native_shader();
         if code.BytecodeLength == 0 {

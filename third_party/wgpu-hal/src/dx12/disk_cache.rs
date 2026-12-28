@@ -31,6 +31,7 @@ use std::{
 use hashbrown::HashMap;
 
 const MAGIC: &[u8; 8] = b"HZDXSC1\n";
+#[cfg(not(target_abi = "uwp"))]
 const PSO_MAGIC: &[u8; 8] = b"HZDXPS1\n";
 const HEADER: usize = 16 + 4 + 8;
 
@@ -42,14 +43,19 @@ pub const MAX_PSO_BYTES: u64 = 128 << 20;
 static FILE: OnceLock<PathBuf> = OnceLock::new();
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 
+#[cfg(not(target_abi = "uwp"))]
 static PSO_FILE: OnceLock<PathBuf> = OnceLock::new();
+#[cfg(not(target_abi = "uwp"))]
 static PSO_CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 
 static SHADER_PRE_HITS: AtomicU64 = AtomicU64::new(0);
 static SHADER_HLSL_HITS: AtomicU64 = AtomicU64::new(0);
 static SHADER_MISSES: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_abi = "uwp"))]
 static PSO_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_abi = "uwp"))]
 static PSO_MISSES: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_abi = "uwp"))]
 static PSO_REJECTED: AtomicU64 = AtomicU64::new(0);
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -62,7 +68,11 @@ pub fn set_file(path: PathBuf) {
 
 /// Keep native DX12 PSO blobs (`GetCachedBlob`) in `path` for the rest of the run.
 /// Only the first call counts; without one no PSO blobs are kept on disk.
+/// No-op on UWP where `ID3D12PipelineState::GetCachedBlob()` triggers `DXGI_ERROR_DEVICE_REMOVED`.
 pub fn set_pso_file(path: PathBuf) {
+    #[cfg(target_abi = "uwp")]
+    let _ = path;
+    #[cfg(not(target_abi = "uwp"))]
     let _ = PSO_FILE.set(path);
 }
 
@@ -70,6 +80,7 @@ pub(super) fn shader_cache_enabled() -> bool {
     FILE.get().is_some()
 }
 
+#[cfg(not(target_abi = "uwp"))]
 pub(super) fn pso_cache_enabled() -> bool {
     PSO_FILE.get().is_some()
 }
@@ -89,6 +100,7 @@ fn cache() -> Option<&'static Mutex<Cache>> {
     Some(CACHE.get_or_init(|| Mutex::new(Cache::load_with(path.clone(), MAGIC, MAX_BYTES))))
 }
 
+#[cfg(not(target_abi = "uwp"))]
 fn pso_cache() -> Option<&'static Mutex<Cache>> {
     let path = PSO_FILE.get()?;
     Some(
@@ -134,6 +146,7 @@ pub(super) fn put(key: u128, bytes: Arc<[u8]>) {
 }
 
 /// Look up a cached native DX12 PSO blob.
+#[cfg(not(target_abi = "uwp"))]
 pub(super) fn get_pso(key: u128) -> Option<Arc<[u8]>> {
     let cache = pso_cache()?.lock().ok()?;
     let found = cache.entries.get(&key).cloned();
@@ -146,6 +159,7 @@ pub(super) fn get_pso(key: u128) -> Option<Arc<[u8]>> {
 }
 
 /// Buffer a freshly extracted `GetCachedBlob()` PSO blob in memory until flush.
+#[cfg(not(target_abi = "uwp"))]
 pub(super) fn put_pso(key: u128, bytes: &[u8]) {
     let Some(cache) = pso_cache() else { return };
     let Ok(mut cache) = cache.lock() else { return };
@@ -153,6 +167,7 @@ pub(super) fn put_pso(key: u128, bytes: &[u8]) {
 }
 
 /// Drop a cached PSO blob that the DX12 driver rejected (e.g. after a driver/OS update).
+#[cfg(not(target_abi = "uwp"))]
 pub(super) fn invalidate_pso(key: u128) {
     PSO_REJECTED.fetch_add(1, Ordering::Relaxed);
     let Some(cache) = pso_cache() else { return };
@@ -169,14 +184,24 @@ pub fn flush_and_log() {
     let pre_hits = SHADER_PRE_HITS.swap(0, Ordering::Relaxed);
     let hlsl_hits = SHADER_HLSL_HITS.swap(0, Ordering::Relaxed);
     let shader_misses = SHADER_MISSES.swap(0, Ordering::Relaxed);
-    let pso_hits = PSO_HITS.swap(0, Ordering::Relaxed);
-    let pso_misses = PSO_MISSES.swap(0, Ordering::Relaxed);
-    let pso_rejected = PSO_REJECTED.swap(0, Ordering::Relaxed);
-    if pre_hits + hlsl_hits + shader_misses + pso_hits + pso_misses + pso_rejected > 0 {
+    #[cfg(target_abi = "uwp")]
+    if pre_hits + hlsl_hits + shader_misses > 0 {
         log::info!(
             "Horizon DX12 cache: shaders {pre_hits} pre-naga hit / {hlsl_hits} hlsl hit / \
-             {shader_misses} miss; PSO {pso_hits} hit / {pso_misses} miss ({pso_rejected} driver-rejected)"
+             {shader_misses} miss (PSO cache disabled on UWP)"
         );
+    }
+    #[cfg(not(target_abi = "uwp"))]
+    {
+        let pso_hits = PSO_HITS.swap(0, Ordering::Relaxed);
+        let pso_misses = PSO_MISSES.swap(0, Ordering::Relaxed);
+        let pso_rejected = PSO_REJECTED.swap(0, Ordering::Relaxed);
+        if pre_hits + hlsl_hits + shader_misses + pso_hits + pso_misses + pso_rejected > 0 {
+            log::info!(
+                "Horizon DX12 cache: shaders {pre_hits} pre-naga hit / {hlsl_hits} hlsl hit / \
+                 {shader_misses} miss; PSO {pso_hits} hit / {pso_misses} miss ({pso_rejected} driver-rejected)"
+            );
+        }
     }
 }
 
@@ -189,6 +214,7 @@ pub fn flush_quiet() {
             }
         }
     }
+    #[cfg(not(target_abi = "uwp"))]
     if let Some(cache) = PSO_CACHE.get() {
         if let Ok(mut guard) = cache.lock() {
             if let Err(error) = guard.flush() {
@@ -255,6 +281,7 @@ impl Hasher128 {
         self.0.write(&[value]);
     }
 
+    #[cfg(not(target_abi = "uwp"))]
     pub(super) fn update_i32(&mut self, value: i32) {
         self.0.write(&value.to_le_bytes());
     }
@@ -271,6 +298,7 @@ impl Hasher128 {
         self.0.write(&value.to_le_bytes());
     }
 
+    #[cfg(not(target_abi = "uwp"))]
     pub(super) fn update_f32(&mut self, value: f32) {
         self.0.write(&value.to_bits().to_le_bytes());
     }

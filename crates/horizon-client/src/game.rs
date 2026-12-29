@@ -1353,10 +1353,6 @@ struct Game<'a> {
     /// The cursor icon the window shows (`widgets::take_cursor` each frame).
     cursor_icon: horizon_client::widgets::Cursor,
     captured: bool,
-    /// On Xbox UWP Game mode the OS may not render a hardware arrow cursor;
-    /// once real mouse events arrive, draw the engine's software cursor in menus.
-    #[cfg(target_abi = "uwp")]
-    pub(super) uwp_mouse_seen: bool,
     /// Native grab mode used by winit. Linux window managers can drop the
     /// grab without a focus event, leaving `captured` true but stale.
     capture_mode: Option<CursorGrabMode>,
@@ -12120,8 +12116,6 @@ impl<'a> Game<'a> {
             cursor: GuiPointer::default(),
             cursor_icon: horizon_client::widgets::Cursor::Arrow,
             captured: false,
-            #[cfg(target_abi = "uwp")]
-            uwp_mouse_seen: false,
             capture_mode: None,
             regrab_on_refocus: false,
             mouse_grab_hook_active: false,

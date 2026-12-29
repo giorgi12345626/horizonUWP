@@ -363,18 +363,6 @@ impl Game<'_> {
             }
             return;
         }
-        #[cfg(target_abi = "uwp")]
-        if origin == input_trace::InputOrigin::User
-            && !self.pad_synthetic_input()
-            && match &event {
-                WindowEvent::CursorMoved { .. } => !self.captured,
-                WindowEvent::MouseInput { .. } => true,
-                WindowEvent::MouseWheel { .. } => !self.pad_right_stick_active(),
-                _ => false,
-            }
-        {
-            self.uwp_mouse_seen = true;
-        }
         if matches!(
             &event,
             WindowEvent::MouseInput {

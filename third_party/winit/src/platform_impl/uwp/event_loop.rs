@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use windows::UI::Core::{
     KeyEventArgs, PointerEventArgs, SystemNavigationManager, VisibilityChangedEventArgs,
     WindowActivatedEventArgs, WindowSizeChangedEventArgs,
 };
-use windows::UI::Input::PointerUpdateKind;
+use windows::UI::Input::{PointerPointProperties, PointerUpdateKind};
 use windows::UI::ViewManagement::{ApplicationView, ApplicationViewBoundsMode};
 use windows_core::{implement, Result as WinResult, HSTRING};
 
@@ -199,7 +199,118 @@ impl<T> Unpin for EventLoopProxy<T> {}
 
 pub(crate) enum PendingEvent {
     Window(WindowEvent),
+    KeyDown {
+        event: KeyEvent,
+        scan_code: u32,
+        is_extended: bool,
+    },
     Device(DeviceEvent),
+}
+
+const BTN_LEFT: u8 = 1 << 0;
+const BTN_RIGHT: u8 = 1 << 1;
+const BTN_MIDDLE: u8 = 1 << 2;
+const BTN_BACK: u8 = 1 << 3;
+const BTN_FORWARD: u8 = 1 << 4;
+
+const MOUSE_BUTTONS: [(u8, MouseButton); 5] = [
+    (BTN_LEFT, MouseButton::Left),
+    (BTN_RIGHT, MouseButton::Right),
+    (BTN_MIDDLE, MouseButton::Middle),
+    (BTN_BACK, MouseButton::Back),
+    (BTN_FORWARD, MouseButton::Forward),
+];
+
+fn sync_mouse_buttons(
+    q: &mut VecDeque<PendingEvent>,
+    pressed_buttons: &AtomicU8,
+    props: &PointerPointProperties,
+) {
+    let mut mask: u8 = 0;
+    if props.IsLeftButtonPressed().unwrap_or(false) {
+        mask |= BTN_LEFT;
+    }
+    if props.IsRightButtonPressed().unwrap_or(false) {
+        mask |= BTN_RIGHT;
+    }
+    if props.IsMiddleButtonPressed().unwrap_or(false) {
+        mask |= BTN_MIDDLE;
+    }
+    if props.IsXButton1Pressed().unwrap_or(false) {
+        mask |= BTN_BACK;
+    }
+    if props.IsXButton2Pressed().unwrap_or(false) {
+        mask |= BTN_FORWARD;
+    }
+
+    let kind = props.PointerUpdateKind().ok();
+    let pressed_kind = match kind {
+        Some(PointerUpdateKind::LeftButtonPressed) => Some((BTN_LEFT, MouseButton::Left)),
+        Some(PointerUpdateKind::RightButtonPressed) => Some((BTN_RIGHT, MouseButton::Right)),
+        Some(PointerUpdateKind::MiddleButtonPressed) => Some((BTN_MIDDLE, MouseButton::Middle)),
+        Some(PointerUpdateKind::XButton1Pressed) => Some((BTN_BACK, MouseButton::Back)),
+        Some(PointerUpdateKind::XButton2Pressed) => Some((BTN_FORWARD, MouseButton::Forward)),
+        _ => None,
+    };
+    if let Some((bit, _)) = pressed_kind {
+        mask |= bit;
+    }
+    match kind {
+        Some(PointerUpdateKind::LeftButtonReleased) => mask &= !BTN_LEFT,
+        Some(PointerUpdateKind::RightButtonReleased) => mask &= !BTN_RIGHT,
+        Some(PointerUpdateKind::MiddleButtonReleased) => mask &= !BTN_MIDDLE,
+        Some(PointerUpdateKind::XButton1Released) => mask &= !BTN_BACK,
+        Some(PointerUpdateKind::XButton2Released) => mask &= !BTN_FORWARD,
+        _ => {}
+    }
+
+    let mut prev = pressed_buttons.load(Ordering::Relaxed);
+    if let Some((bit, button)) = pressed_kind {
+        if (prev & bit) != 0 {
+            q.push_back(PendingEvent::Window(WindowEvent::MouseInput {
+                device_id: crate::event::DeviceId(DeviceId),
+                state: ElementState::Released,
+                button,
+            }));
+            prev &= !bit;
+        }
+    }
+
+    for &(bit, button) in &MOUSE_BUTTONS {
+        let was_down = (prev & bit) != 0;
+        let is_down = (mask & bit) != 0;
+        if is_down && !was_down {
+            q.push_back(PendingEvent::Window(WindowEvent::MouseInput {
+                device_id: crate::event::DeviceId(DeviceId),
+                state: ElementState::Pressed,
+                button,
+            }));
+        } else if !is_down && was_down {
+            q.push_back(PendingEvent::Window(WindowEvent::MouseInput {
+                device_id: crate::event::DeviceId(DeviceId),
+                state: ElementState::Released,
+                button,
+            }));
+        }
+    }
+
+    pressed_buttons.store(mask, Ordering::Relaxed);
+}
+
+fn release_all_mouse_buttons(q: &mut VecDeque<PendingEvent>, pressed_buttons: &AtomicU8) {
+    let prev = pressed_buttons.swap(0, Ordering::Relaxed);
+    if prev == 0 {
+        return;
+    }
+    for &(bit, button) in &MOUSE_BUTTONS {
+        if (prev & bit) != 0 {
+            q.push_back(PendingEvent::Window(WindowEvent::MouseInput {
+                device_id: crate::event::DeviceId(DeviceId),
+                state: ElementState::Released,
+                button,
+            }));
+        }
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -446,6 +557,7 @@ impl IFrameworkView_Impl for WinitView_Impl {
         }
 
         let modifiers = Arc::new(Mutex::new(ModifierTracker::default()));
+        let pressed_buttons = Arc::new(AtomicU8::new(0));
 
         {
             let closed = closed.clone();
@@ -501,24 +613,27 @@ impl IFrameworkView_Impl for WinitView_Impl {
             let focused = focused.clone();
             let pending = pending.clone();
             let modifiers = modifiers.clone();
+            let pressed_buttons = pressed_buttons.clone();
             win.Activated(&TypedEventHandler::<CoreWindow, WindowActivatedEventArgs>::new(
                 move |_, args| {
                     if let Some(a) = args.as_ref() {
                         let is_focused = a.WindowActivationState().ok()
                             != Some(CoreWindowActivationState::Deactivated);
                         focused.store(is_focused, Ordering::Relaxed);
-                        if !is_focused {
-                            if let Ok(mut m) = modifiers.lock() {
-                                if let Some(mods) = m.clear() {
-                                    if let Ok(mut q) = pending.lock() {
-                                        q.push_back(PendingEvent::Window(
-                                            WindowEvent::ModifiersChanged(mods),
-                                        ));
-                                    }
-                                }
-                            }
-                        }
+                        let cleared_mods = if !is_focused {
+                            modifiers.lock().ok().and_then(|mut m| m.clear())
+                        } else {
+                            None
+                        };
                         if let Ok(mut q) = pending.lock() {
+                            if !is_focused {
+                                release_all_mouse_buttons(&mut q, &pressed_buttons);
+                            }
+                            if let Some(mods) = cleared_mods {
+                                q.push_back(PendingEvent::Window(
+                                    WindowEvent::ModifiersChanged(mods),
+                                ));
+                            }
                             q.push_back(PendingEvent::Window(WindowEvent::Focused(is_focused)));
                         }
                     }
@@ -560,11 +675,11 @@ impl IFrameworkView_Impl for WinitView_Impl {
                                         WindowEvent::ModifiersChanged(mods),
                                     ));
                                 }
-                                q.push_back(PendingEvent::Window(WindowEvent::KeyboardInput {
-                                    device_id: crate::event::DeviceId(DeviceId),
+                                q.push_back(PendingEvent::KeyDown {
                                     event,
-                                    is_synthetic: false,
-                                }));
+                                    scan_code,
+                                    is_extended,
+                                });
                             }
                         }
                     }
@@ -647,14 +762,9 @@ impl IFrameworkView_Impl for WinitView_Impl {
             let pending = pending.clone();
             let cursor_grabbed = cursor_grabbed.clone();
             let last_cursor_phys = last_cursor_phys.clone();
+            let pressed_buttons = pressed_buttons.clone();
             win.PointerMoved(&TypedEventHandler::<CoreWindow, PointerEventArgs>::new(
                 move |_, args| {
-                    // While the pointer is grabbed for 3D look, camera input comes strictly
-                    // from MouseDevice::MouseMoved (DeviceEvent::MouseMotion); ignore
-                    // CoreWindow PointerMoved echoes (including SetPointerPosition warps).
-                    if cursor_grabbed.load(Ordering::Relaxed) {
-                        return Ok(());
-                    }
                     if let Some(a) = args.as_ref() {
                         if let Ok(pt) = a.CurrentPoint() {
                             let dev_type = pt
@@ -662,6 +772,20 @@ impl IFrameworkView_Impl for WinitView_Impl {
                                 .and_then(|d| d.PointerDeviceType())
                                 .ok();
                             if dev_type == Some(PointerDeviceType::Touch) {
+                                return Ok(());
+                            }
+                            // Sync chorded mouse button transitions (e.g. pressing/releasing a
+                            // second button while another is held) BEFORE skipping grabbed 3D
+                            // cursor motion or sub-pixel jitter.
+                            if let Ok(props) = pt.Properties() {
+                                if let Ok(mut q) = pending.lock() {
+                                    sync_mouse_buttons(&mut q, &pressed_buttons, &props);
+                                }
+                            }
+                            // While the pointer is grabbed for 3D look, camera input comes strictly
+                            // from MouseDevice::MouseMoved (DeviceEvent::MouseMotion); ignore
+                            // CoreWindow PointerMoved echoes (including SetPointerPosition warps).
+                            if cursor_grabbed.load(Ordering::Relaxed) {
                                 return Ok(());
                             }
                             if let Ok(pos) = pt.Position() {
@@ -707,6 +831,7 @@ impl IFrameworkView_Impl for WinitView_Impl {
             let cursor_visible = cursor_visible.clone();
             let cursor_grabbed = cursor_grabbed.clone();
             let last_cursor_phys = last_cursor_phys.clone();
+            let pressed_buttons = pressed_buttons.clone();
             win.PointerPressed(&TypedEventHandler::<CoreWindow, PointerEventArgs>::new(
                 move |_, args| {
                     let pt = args.as_ref().and_then(|a| a.CurrentPoint().ok());
@@ -718,9 +843,9 @@ impl IFrameworkView_Impl for WinitView_Impl {
                         return Ok(());
                     }
                     let pos = pt.as_ref().and_then(|p| p.Position().ok());
-                    let button = pt
+                    let props = pt.as_ref().and_then(|p| p.Properties().ok());
+                    let logged_button = props
                         .as_ref()
-                        .and_then(|p| p.Properties().ok())
                         .map(|props| match props.PointerUpdateKind().ok() {
                             Some(PointerUpdateKind::LeftButtonPressed) => MouseButton::Left,
                             Some(PointerUpdateKind::RightButtonPressed) => MouseButton::Right,
@@ -742,7 +867,7 @@ impl IFrameworkView_Impl for WinitView_Impl {
                         && !LOGGED_POINTER_PRESSED.swap(true, Ordering::Relaxed)
                     {
                         log::info!(
-                            "winit-uwp: first PointerPressed (device={dev_type:?}, button={button:?}, dip={:?})",
+                            "winit-uwp: first PointerPressed (device={dev_type:?}, button={logged_button:?}, dip={:?})",
                             pos.map(|p| (p.X, p.Y))
                         );
                     }
@@ -763,11 +888,24 @@ impl IFrameworkView_Impl for WinitView_Impl {
                                 }));
                             }
                         }
-                        q.push_back(PendingEvent::Window(WindowEvent::MouseInput {
-                            device_id: crate::event::DeviceId(DeviceId),
-                            state: ElementState::Pressed,
-                            button,
-                        }));
+                        if let Some(props) = props.as_ref() {
+                            sync_mouse_buttons(&mut q, &pressed_buttons, props);
+                        } else {
+                            let prev = pressed_buttons.load(Ordering::Relaxed);
+                            if (prev & BTN_LEFT) != 0 {
+                                q.push_back(PendingEvent::Window(WindowEvent::MouseInput {
+                                    device_id: crate::event::DeviceId(DeviceId),
+                                    state: ElementState::Released,
+                                    button: MouseButton::Left,
+                                }));
+                            }
+                            q.push_back(PendingEvent::Window(WindowEvent::MouseInput {
+                                device_id: crate::event::DeviceId(DeviceId),
+                                state: ElementState::Pressed,
+                                button: MouseButton::Left,
+                            }));
+                            pressed_buttons.store(prev | BTN_LEFT, Ordering::Relaxed);
+                        }
                     }
                     Ok(())
                 },
@@ -775,6 +913,7 @@ impl IFrameworkView_Impl for WinitView_Impl {
         }
         {
             let pending = pending.clone();
+            let pressed_buttons = pressed_buttons.clone();
             win.PointerReleased(&TypedEventHandler::<CoreWindow, PointerEventArgs>::new(
                 move |_, args| {
                     let pt = args.as_ref().and_then(|a| a.CurrentPoint().ok());
@@ -785,9 +924,9 @@ impl IFrameworkView_Impl for WinitView_Impl {
                     if dev_type == Some(PointerDeviceType::Touch) {
                         return Ok(());
                     }
-                    let button = pt
+                    let props = pt.as_ref().and_then(|p| p.Properties().ok());
+                    let logged_button = props
                         .as_ref()
-                        .and_then(|p| p.Properties().ok())
                         .and_then(|props| props.PointerUpdateKind().ok())
                         .map(|kind| match kind {
                             PointerUpdateKind::LeftButtonReleased => MouseButton::Left,
@@ -802,19 +941,39 @@ impl IFrameworkView_Impl for WinitView_Impl {
                         && !LOGGED_POINTER_RELEASED.swap(true, Ordering::Relaxed)
                     {
                         log::info!(
-                            "winit-uwp: first PointerReleased (device={dev_type:?}, button={button:?})"
+                            "winit-uwp: first PointerReleased (device={dev_type:?}, button={logged_button:?})"
                         );
                     }
                     if let Ok(mut q) = pending.lock() {
-                        q.push_back(PendingEvent::Window(WindowEvent::MouseInput {
-                            device_id: crate::event::DeviceId(DeviceId),
-                            state: ElementState::Released,
-                            button,
-                        }));
+                        if let Some(props) = props.as_ref() {
+                            sync_mouse_buttons(&mut q, &pressed_buttons, props);
+                        } else {
+                            release_all_mouse_buttons(&mut q, &pressed_buttons);
+                        }
                     }
                     Ok(())
                 },
             ))?;
+        }
+        {
+            let pending = pending.clone();
+            let pressed_buttons = pressed_buttons.clone();
+            let _ = win.PointerCaptureLost(&TypedEventHandler::<CoreWindow, PointerEventArgs>::new(
+                move |_, args| {
+                    let dev_type = args
+                        .as_ref()
+                        .and_then(|a| a.CurrentPoint().ok())
+                        .and_then(|p| p.PointerDevice().ok())
+                        .and_then(|d| d.PointerDeviceType().ok());
+                    if dev_type == Some(PointerDeviceType::Touch) {
+                        return Ok(());
+                    }
+                    if let Ok(mut q) = pending.lock() {
+                        release_all_mouse_buttons(&mut q, &pressed_buttons);
+                    }
+                    Ok(())
+                },
+            ));
         }
         {
             let pending = pending.clone();
@@ -878,27 +1037,91 @@ impl IFrameworkView_Impl for WinitView_Impl {
                                 let mut buf = [0u8; 4];
                                 let s = SmolStr::new(ch.encode_utf8(&mut buf));
                                 let key = Key::Character(s.clone());
+                                let char_status = a.KeyStatus().ok();
+                                let char_scan =
+                                    char_status.as_ref().map(|k| k.ScanCode).unwrap_or(0);
+                                let char_ext = char_status
+                                    .as_ref()
+                                    .map(|k| k.IsExtendedKey)
+                                    .unwrap_or(false);
                                 if let Ok(mut q) = pending.lock() {
-                                    q.push_back(PendingEvent::Window(
-                                        WindowEvent::KeyboardInput {
-                                            device_id: crate::event::DeviceId(DeviceId),
-                                            event: KeyEvent {
-                                                physical_key: PhysicalKey::Unidentified(
-                                                    NativeKeyCode::Unidentified,
-                                                ),
-                                                logical_key: key.clone(),
-                                                text: Some(s.clone()),
-                                                location: KeyLocation::Standard,
-                                                state: ElementState::Pressed,
-                                                repeat: false,
-                                                platform_specific: KeyEventExtra {
-                                                    key_without_modifiers: key,
-                                                    text_with_all_modifiers: Some(s),
+                                    let mut coalesced = false;
+                                    if char_scan != 0 {
+                                        for pending_ev in q.iter_mut().rev() {
+                                            if let PendingEvent::KeyDown {
+                                                event,
+                                                scan_code,
+                                                is_extended,
+                                            } = pending_ev
+                                            {
+                                                if *scan_code == char_scan
+                                                    && *is_extended == char_ext
+                                                    && event.text.is_none()
+                                                {
+                                                    event.text = Some(s.clone());
+                                                    event
+                                                        .platform_specific
+                                                        .text_with_all_modifiers = Some(s.clone());
+                                                    if matches!(
+                                                        event.logical_key,
+                                                        Key::Unidentified(_)
+                                                    ) {
+                                                        event.logical_key = key.clone();
+                                                        event
+                                                            .platform_specific
+                                                            .key_without_modifiers = key.clone();
+                                                    }
+                                                    coalesced = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        for pending_ev in q.iter_mut().rev() {
+                                            if let PendingEvent::KeyDown { event, .. } = pending_ev
+                                            {
+                                                if event.text.is_none() {
+                                                    event.text = Some(s.clone());
+                                                    event
+                                                        .platform_specific
+                                                        .text_with_all_modifiers = Some(s.clone());
+                                                    if matches!(
+                                                        event.logical_key,
+                                                        Key::Unidentified(_)
+                                                    ) {
+                                                        event.logical_key = key.clone();
+                                                        event
+                                                            .platform_specific
+                                                            .key_without_modifiers = key.clone();
+                                                    }
+                                                    coalesced = true;
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if !coalesced {
+                                        q.push_back(PendingEvent::Window(
+                                            WindowEvent::KeyboardInput {
+                                                device_id: crate::event::DeviceId(DeviceId),
+                                                event: KeyEvent {
+                                                    physical_key: PhysicalKey::Unidentified(
+                                                        NativeKeyCode::Unidentified,
+                                                    ),
+                                                    logical_key: key.clone(),
+                                                    text: Some(s.clone()),
+                                                    location: KeyLocation::Standard,
+                                                    state: ElementState::Pressed,
+                                                    repeat: false,
+                                                    platform_specific: KeyEventExtra {
+                                                        key_without_modifiers: key,
+                                                        text_with_all_modifiers: Some(s),
+                                                    },
                                                 },
+                                                is_synthetic: false,
                                             },
-                                            is_synthetic: false,
-                                        },
-                                    ));
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -1014,6 +1237,19 @@ impl IFrameworkView_Impl for WinitView_Impl {
                             PendingEvent::Window(event) => {
                                 (state.callback)(
                                     event::Event::WindowEvent { window_id, event },
+                                    &state.active_el,
+                                );
+                            }
+                            PendingEvent::KeyDown { event, .. } => {
+                                (state.callback)(
+                                    event::Event::WindowEvent {
+                                        window_id,
+                                        event: WindowEvent::KeyboardInput {
+                                            device_id: crate::event::DeviceId(DeviceId),
+                                            event,
+                                            is_synthetic: false,
+                                        },
+                                    },
                                     &state.active_el,
                                 );
                             }

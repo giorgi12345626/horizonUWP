@@ -287,6 +287,8 @@ impl super::Device {
     pub(super) unsafe fn wait_for_present_queue_idle(&self) -> Result<(), crate::DeviceError> {
         let cur_value = unsafe { self.idler.fence.GetCompletedValue() };
         if cur_value == !0 {
+            let reason = unsafe { self.raw.GetDeviceRemovedReason() };
+            log::error!("wait_for_present_queue_idle: GetDeviceRemovedReason = {reason:?}");
             return Err(crate::DeviceError::Lost);
         }
 
@@ -294,9 +296,9 @@ impl super::Device {
 
         let value = cur_value + 1;
         unsafe { self.present_queue.Signal(&self.idler.fence, value) }
-            .into_device_result("Signal")?;
+            .into_device_result_with_reason("Signal", &self.raw)?;
         let hr = unsafe { self.idler.fence.SetEventOnCompletion(value, event.0) };
-        hr.into_device_result("Set event")?;
+        hr.into_device_result_with_reason("Set event", &self.raw)?;
         unsafe { Threading::WaitForSingleObject(event.0, Threading::INFINITE) };
         Ok(())
     }
@@ -683,7 +685,8 @@ impl crate::Device for super::Device {
     ) -> Result<crate::BufferMapping, crate::DeviceError> {
         let mut ptr = ptr::null_mut();
         // TODO: 0 for subresource should be fine here until map and unmap buffer is subresource aware?
-        unsafe { buffer.resource.Map(0, None, Some(&mut ptr)) }.into_device_result("Map buffer")?;
+        unsafe { buffer.resource.Map(0, None, Some(&mut ptr)) }
+            .into_device_result_with_reason("Map buffer", &self.raw)?;
 
         Ok(crate::BufferMapping {
             ptr: ptr::NonNull::new(unsafe { ptr.offset(range.start as isize).cast::<u8>() })
@@ -1976,7 +1979,8 @@ impl crate::Device for super::Device {
                 suballocation::DeviceAllocationContext::from(self).create_buffer(&buffer_desc)?;
 
             let mut mapping = ptr::null_mut::<ffi::c_void>();
-            unsafe { buffer.Map(0, None, Some(&mut mapping)) }.into_device_result("Map")?;
+            unsafe { buffer.Map(0, None, Some(&mut mapping)) }
+                .into_device_result_with_reason("Map", &self.raw)?;
 
             assert!(!mapping.is_null());
             assert_eq!(mapping as usize % 4, 0);
@@ -2897,7 +2901,8 @@ impl crate::Device for super::Device {
             } {
                 Foundation::WAIT_OBJECT_0 => {}
                 Foundation::WAIT_ABANDONED | Foundation::WAIT_FAILED => {
-                    log::error!("Wait failed!");
+                    let reason = unsafe { self.raw.GetDeviceRemovedReason() };
+                    log::error!("Wait failed! GetDeviceRemovedReason = {reason:?}");
                     break Err(crate::DeviceError::Lost);
                 }
                 Foundation::WAIT_TIMEOUT => {
@@ -2905,7 +2910,10 @@ impl crate::Device for super::Device {
                     break Ok(false);
                 }
                 other => {
-                    log::error!("Unexpected wait status: 0x{other:?}");
+                    let reason = unsafe { self.raw.GetDeviceRemovedReason() };
+                    log::error!(
+                        "Unexpected wait status: 0x{other:?} (GetDeviceRemovedReason = {reason:?})"
+                    );
                     break Err(crate::DeviceError::Lost);
                 }
             };

@@ -198,15 +198,27 @@ fn acquire_helper_slot() -> Option<HelperGuard> {
 /// queue. Nested calls take only remaining helper slots (or run inline on the caller thread),
 /// guaranteeing bounded concurrency and zero deadlocks.
 pub(crate) fn run_pool<'scope>(parallel: bool, tasks: Vec<Box<dyn FnOnce() + Send + 'scope>>) {
+    run_pool_with_options(parallel, 8 << 20, MAX_PIPELINE_WORKERS, tasks);
+}
+
+/// Runs `tasks` across up to `min(tasks.len(), max_workers)` threads via a shared work queue,
+/// using `stack_size` bytes per spawned `horizon-worker-pipeline` helper while respecting the
+/// global `MAX_PIPELINE_WORKERS` helper quota.
+pub(crate) fn run_pool_with_options<'scope>(
+    parallel: bool,
+    stack_size: usize,
+    max_workers: usize,
+    tasks: Vec<Box<dyn FnOnce() + Send + 'scope>>,
+) {
     let count = tasks.len();
-    if !parallel || count <= 1 {
+    if !parallel || count <= 1 || max_workers <= 1 {
         for task in tasks {
             task();
         }
         return;
     }
     let queue = Mutex::new(std::collections::VecDeque::from(tasks));
-    let want_helpers = (count - 1).min(MAX_PIPELINE_WORKERS.saturating_sub(1));
+    let want_helpers = (count - 1).min(max_workers.saturating_sub(1));
     let mut slots = Vec::with_capacity(want_helpers);
     for _ in 0..want_helpers {
         let Some(guard) = acquire_helper_slot() else {
@@ -237,7 +249,7 @@ pub(crate) fn run_pool<'scope>(parallel: bool, tasks: Vec<Box<dyn FnOnce() + Sen
             if let Ok(handle) = std::thread::Builder::new()
                 .name("horizon-worker-pipeline".into())
                 // Drivers' shader compilers expect a main thread's stack.
-                .stack_size(8 << 20)
+                .stack_size(stack_size)
                 .spawn_scoped(scope, move || {
                     let _guard = guard;
                     drain(queue_ref);

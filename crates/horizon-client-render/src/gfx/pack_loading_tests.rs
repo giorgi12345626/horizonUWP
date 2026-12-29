@@ -35,6 +35,10 @@ fn retired_pack_builds_wait_for_blocked_thread_on_teardown() {
         thread,
         label: "blocked".into(),
         started: std::time::Instant::now(),
+        progress: Arc::new((
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(0),
+        )),
     };
 
     let mut retired = RetiredPackBuilds::default();
@@ -86,6 +90,10 @@ fn retired_pack_builds_reaps_finished_and_ignores_panics() {
         }),
         label: "panic".into(),
         started: std::time::Instant::now(),
+        progress: Arc::new((
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(0),
+        )),
     };
 
     let mut retired = RetiredPackBuilds::default();

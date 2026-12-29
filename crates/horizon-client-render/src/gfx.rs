@@ -14843,6 +14843,11 @@ struct PackLoading {
     thread: std::thread::JoinHandle<PackBuildResult>,
     label: String,
     started: std::time::Instant,
+    /// `(done, total)` pipeline jobs updated by `pack_post::compile`.
+    progress: std::sync::Arc<(
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicUsize,
+    )>,
 }
 
 /// Retired classic shader pack build threads whose results are no longer needed, kept so

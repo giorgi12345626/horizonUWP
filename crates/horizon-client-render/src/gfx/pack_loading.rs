@@ -364,6 +364,11 @@ impl Renderer {
         let clouds = self.cloud_bindings.clone();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancelled = cancel.clone();
+        let progress = std::sync::Arc::new((
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(0),
+        ));
+        let build_progress = progress.clone();
         let build = move || {
             let world = pack_post::World {
                 atlas,
@@ -386,8 +391,17 @@ impl Renderer {
                 weather: true,
                 hand: true,
             };
-            pack_post::PackPost::new(&device, &queue, &adapter, pack, format, world, &cancelled)
-                .map(|p| p.with_attribute_ids(|| block_ids))
+            pack_post::PackPost::new_with_progress(
+                &device,
+                &queue,
+                &adapter,
+                pack,
+                format,
+                world,
+                &cancelled,
+                Some(&build_progress),
+            )
+            .map(|p| p.with_attribute_ids(|| block_ids))
         };
         // A pack is not the game's code: a panic building it turns the pack off (#3525).
         // Video memory running out under it is neither's fault, whatever else failed after it:
@@ -422,6 +436,7 @@ impl Renderer {
                     label,
                     started,
                     _cancel: CancelOnDrop(cancel),
+                    progress,
                 });
             }
             Err(e) => {
@@ -465,6 +480,16 @@ impl Renderer {
     /// background.
     pub fn shader_pack_loading(&self) -> bool {
         self.pack_loading.is_some() || self.native_pack_loader.is_loading()
+    }
+    /// Classic shader pack pipeline compilation progress `(done, total)`, while a classic pack
+    /// is building in the background.
+    pub fn shader_pack_progress(&self) -> Option<(usize, usize)> {
+        self.pack_loading.as_ref().map(|p| {
+            (
+                p.progress.0.load(std::sync::atomic::Ordering::Relaxed),
+                p.progress.1.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        })
     }
     /// Whether the classic shader pack has a running build.
     pub fn classic_shader_pack_loading(&self) -> bool {

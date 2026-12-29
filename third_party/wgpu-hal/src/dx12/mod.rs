@@ -511,6 +511,24 @@ impl Queue {
         &self.raw
     }
 
+    fn check_device_result<T>(
+        &self,
+        result: windows::core::Result<T>,
+        description: &str,
+    ) -> Result<T, crate::DeviceError> {
+        result.into_device_result(description).inspect_err(|err| {
+            if matches!(err, crate::DeviceError::Lost) {
+                let mut device: Option<Direct3D12::ID3D12Device> = None;
+                if unsafe { self.raw.GetDevice(&mut device) }.is_ok() {
+                    if let Some(device) = device {
+                        let reason = unsafe { device.GetDeviceRemovedReason() };
+                        log::error!("{description}: GetDeviceRemovedReason = {reason:?}");
+                    }
+                }
+            }
+        })
+    }
+
     /// Stage a `ID3D12CommandQueue::Wait(fence, value)` for the next
     /// [`crate::Queue::submit`]. The wait is enqueued before the
     /// submit's command lists, so subsequent GPU work observes the
@@ -1489,7 +1507,10 @@ impl crate::Queue for Queue {
         {
             let mut waits = self.pending_waits.lock();
             for (fence, value) in waits.drain(..) {
-                unsafe { self.raw.Wait(&fence, value) }.into_device_result("Wait pending fence")?;
+                self.check_device_result(
+                    unsafe { self.raw.Wait(&fence, value) },
+                    "Wait pending fence",
+                )?;
             }
         }
 
@@ -1498,16 +1519,20 @@ impl crate::Queue for Queue {
             unsafe { self.raw.ExecuteCommandLists(&temp_lists) }
         }
 
-        unsafe { self.raw.Signal(&signal_fence.raw, signal_value) }
-            .into_device_result("Signal fence")?;
+        self.check_device_result(
+            unsafe { self.raw.Signal(&signal_fence.raw, signal_value) },
+            "Signal fence",
+        )?;
 
         // Drain caller-staged signals after our own Signal so each
         // additional fence value publishes once the submit completes.
         {
             let mut signals = self.pending_signals.lock();
             for (fence, value) in signals.drain(..) {
-                unsafe { self.raw.Signal(&fence, value) }
-                    .into_device_result("Signal pending fence")?;
+                self.check_device_result(
+                    unsafe { self.raw.Signal(&fence, value) },
+                    "Signal pending fence",
+                )?;
             }
         }
 
@@ -1539,14 +1564,13 @@ impl crate::Queue for Queue {
             // `DXGI_PRESENT_RESTART` drops those stale frames. See also:
             // https://github.com/bigfatbrowncat/noflicker_directx_window
             profiling::scope!("IDXGISwapchain3::Present(RESTART)");
-            unsafe { sc.raw.Present(1, Dxgi::DXGI_PRESENT_RESTART) }
-                .ok()
-                .into_device_result("Present(RESTART)")?;
+            self.check_device_result(
+                unsafe { sc.raw.Present(1, Dxgi::DXGI_PRESENT_RESTART) }.ok(),
+                "Present(RESTART)",
+            )?;
         } else {
             profiling::scope!("IDXGISwapchain3::Present");
-            unsafe { sc.raw.Present(interval, flags) }
-                .ok()
-                .into_device_result("Present")?;
+            self.check_device_result(unsafe { sc.raw.Present(interval, flags) }.ok(), "Present")?;
         }
         sc.pending_present_count += 1;
 
@@ -1563,13 +1587,17 @@ impl crate::Queue for Queue {
             .idle_fence_value
             .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
             + 1;
-        unsafe { self.raw.Signal(&self.idle_fence, value) }
-            .into_device_result("Signal idle fence")?;
-        unsafe {
-            self.idle_fence
-                .SetEventOnCompletion(value, self.idle_event.0)
-        }
-        .into_device_result("SetEventOnCompletion")?;
+        self.check_device_result(
+            unsafe { self.raw.Signal(&self.idle_fence, value) },
+            "Signal idle fence",
+        )?;
+        self.check_device_result(
+            unsafe {
+                self.idle_fence
+                    .SetEventOnCompletion(value, self.idle_event.0)
+            },
+            "SetEventOnCompletion",
+        )?;
         unsafe { Threading::WaitForSingleObject(self.idle_event.0, Threading::INFINITE) };
         Ok(())
     }

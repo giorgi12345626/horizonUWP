@@ -9572,11 +9572,17 @@ impl Game<'_> {
             // shader for one or more redraws. The title and disconnect screens never show it:
             // their own frames leave the pack's build alone, so the overlay would never lift.
             self.shader_overlay_frame = true;
+            let progress = renderer
+                .shader_pack_progress()
+                .filter(|&(_, total)| total > 0)
+                .map_or(0.0, |(done, total)| {
+                    (done.min(total) as f32 / total as f32).clamp(0.0, 1.0)
+                });
             Self::draw_native_loading_overlay(
                 &mut hud,
                 &self.gui.atlas,
                 "",
-                0.0,
+                progress,
                 self.settings.file.bool("darkMojangStudiosBackground"),
                 mod_api::LoadingOverlayPhase::Startup,
             );

@@ -1995,9 +1995,10 @@ impl Job {
     }
 }
 
-/// Makes the pipelines of `jobs` on as many threads as the machine has cores (up to 8): the
-/// driver compiles a big pack's programs for tens of seconds one at a time, on one core. The
-/// first one wgpu or the driver refuses, with why; `None` when all are made.
+/// Makes the pipelines of `jobs` across the bounded pipeline worker pool (16 MiB stacks, capped at
+/// 2 workers on UWP and 4 elsewhere): the driver compiles a big pack's programs in parallel without
+/// starving RAM or overflowing the default 2 MiB Windows/UWP thread stack. Returns the first
+/// non-optional pipeline wgpu or the driver refuses, with why; `None` when all are made.
 ///
 /// A refusal doesn't stop the others: every job is made, so that the serial rebuild `new` then
 /// runs finds the driver's shader cache warm instead of compiling the rest cold, one at a time.
@@ -2006,36 +2007,60 @@ fn compile(
     device: &wgpu::Device,
     jobs: &[Job],
     cancel: &std::sync::atomic::AtomicBool,
+    progress: Option<&(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize)>,
 ) -> Option<(String, String)> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let threads = horizon_threads::available_parallelism()
-        .map_or(1, |n| n.get())
-        .clamp(1, 8)
-        .min(jobs.len().max(1));
+    if let Some((done, total)) = progress {
+        total.store(jobs.len(), Ordering::Relaxed);
+        done.store(0, Ordering::Relaxed);
+    }
+    let started = std::time::Instant::now();
+    let parallel = super::reuse::side_by_side(device);
+    // Matches horizon_shaders::glsl::GLSL_PARSE_STACK (16 MiB) so naga HLSL lowering and FXC
+    // D3DCompile never hit Windows/UWP's 2 MiB default thread stack ceiling.
+    let stack_size = 16 << 20;
+    let max_workers = if cfg!(target_abi = "uwp") { 2 } else { 4 };
+    let workers = jobs.len().min(max_workers).max(1);
     let next = AtomicUsize::new(0);
     let refused = std::sync::Mutex::new(None);
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                while !cancel.load(Ordering::Relaxed)
-                    && let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed))
-                {
-                    if let Err(e) = job.create_checked(device) {
-                        if job.is_optional() {
-                            log::debug!(
-                                "shader pack: optional pipeline {} skipped ({e})",
-                                job.label()
-                            );
-                        } else {
-                            let mut refused = refused.lock().unwrap_or_else(|e| e.into_inner());
-                            refused.get_or_insert((job.label().to_owned(), e));
+    {
+        let next = &next;
+        let refused = &refused;
+        let tasks: Vec<Box<dyn FnOnce() + Send + '_>> = (0..workers)
+            .map(|_| {
+                Box::new(move || {
+                    while !cancel.load(Ordering::Relaxed)
+                        && let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        if let Err(e) = job.create_checked(device) {
+                            if job.is_optional() {
+                                log::debug!(
+                                    "shader pack: optional pipeline {} skipped ({e})",
+                                    job.label()
+                                );
+                            } else {
+                                let mut refused = refused.lock().unwrap_or_else(|e| e.into_inner());
+                                refused.get_or_insert((job.label().to_owned(), e));
+                            }
+                        }
+                        if let Some((done, _)) = progress {
+                            done.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                }
-            });
-        }
-    });
-    refused.into_inner().unwrap_or_else(|e| e.into_inner())
+                }) as Box<dyn FnOnce() + Send + '_>
+            })
+            .collect();
+        super::reuse::run_pool_with_options(parallel, stack_size, max_workers, tasks);
+    }
+    let refused = refused.into_inner().unwrap_or_else(|e| e.into_inner());
+    log::info!(
+        "shader pack: compiled {} pipeline jobs in {} ms (workers={}, refused={})",
+        jobs.len(),
+        started.elapsed().as_millis(),
+        if parallel { workers } else { 1 },
+        refused.is_some(),
+    );
+    refused
 }
 
 /// Vertex buffer layouts owned, for a `RenderJob`.
@@ -3249,6 +3274,19 @@ impl PackPost {
         world: World<'_>,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Self, Refused> {
+        Self::new_with_progress(device, queue, adapter, post, screen, world, cancel, None)
+    }
+
+    pub(crate) fn new_with_progress(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        adapter: &wgpu::Adapter,
+        post: Post,
+        screen: wgpu::TextureFormat,
+        world: World<'_>,
+        cancel: &std::sync::atomic::AtomicBool,
+        progress: Option<&(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize)>,
+    ) -> Result<Self, Refused> {
         use std::sync::atomic::Ordering;
         blend_capability::check(
             post.per_buffer_blending_required,
@@ -3256,21 +3294,27 @@ impl PackPost {
         )?;
         let spare = (post.clone(), world.clone());
         let (built, jobs) = Self::build(device, queue, adapter, post, screen, world, true, cancel)?;
-        let refused = compile(device, &jobs, cancel);
+        let refused = compile(device, &jobs, cancel, progress);
         // Some pipelines may be left unmade: the pack can't draw.
         if cancel.load(Ordering::Relaxed) {
             return Err(Refused::cancelled(built.notes));
         }
-        let Some((program, refused)) = refused else {
-            return Ok(built);
+        let built = match refused {
+            None => built,
+            Some((program, refused)) => {
+                log::warn!(
+                    "shader pack: {program} was refused ({refused}): building it again a program at a time"
+                );
+                drop((built, jobs));
+                let (post, world) = spare;
+                Self::build(device, queue, adapter, post, screen, world, false, cancel)?.0
+            }
         };
-        log::warn!(
-            "shader pack: {program} was refused ({refused}): building it again a program at a time"
-        );
-        drop((built, jobs));
-        let (post, world) = spare;
-        Self::build(device, queue, adapter, post, screen, world, false, cancel)
-            .map(|(built, _)| built)
+        #[cfg(windows)]
+        if adapter.get_info().backend == wgpu::Backend::Dx12 {
+            wgpu::hal::dx12::disk_cache::flush_and_log();
+        }
+        Ok(built)
     }
 
     /// `new`'s work: with `defer`, the pipelines are left to make (the jobs returned).
@@ -7427,9 +7471,9 @@ mod tests {
             .map(|i| job(&format!("composite{i}"), module(plain)))
             .unzip();
         // Cancelled before it starts: nothing is made (`new` then drops the pack).
-        assert_eq!(compile(&device, &jobs, &true.into()), None);
+        assert_eq!(compile(&device, &jobs, &true.into(), None), None);
         assert!(slots.iter().all(|s| s.get().is_none()));
-        assert_eq!(compile(&device, &jobs, &go), None);
+        assert_eq!(compile(&device, &jobs, &go, None), None);
         assert!(slots.iter().all(|s| s.get().is_some()));
         // A binding the layout doesn't have: wgpu refuses the pipeline.
         let bound = "@group(0) @binding(0) var<storage, read_write> b: array<u32>;\n\
@@ -7438,7 +7482,7 @@ mod tests {
         let (slots, mut jobs): (Vec<_>, Vec<_>) =
             (0..4).map(|i| job(&format!("c{i}"), module(plain))).unzip();
         jobs.insert(2, bad);
-        let (program, _why) = compile(&device, &jobs, &go).expect("the pipeline is refused");
+        let (program, _why) = compile(&device, &jobs, &go, None).expect("the pipeline is refused");
         assert_eq!(program, "deferred3");
         // The refusal stops none of the others: they are all made.
         assert!(slots.iter().all(|s| s.get().is_some()));

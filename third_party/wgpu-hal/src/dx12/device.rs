@@ -353,6 +353,25 @@ impl super::Device {
             &layout.naga_options
         };
 
+        let source_name_str = stage
+            .module
+            .raw_name
+            .as_deref()
+            .and_then(|c| c.to_str().ok());
+        let is_debug = self
+            .shared
+            .private_caps
+            .instance_flags
+            .contains(wgt::InstanceFlags::DEBUG);
+        let low_opt_fxc = self.compiler_container.is_fxc()
+            && !is_debug
+            && shader_compilation::is_uwp_shader_pack_program(source_name_str);
+        let cache_compiler = if low_opt_fxc {
+            "fxc-o0"
+        } else {
+            self.compiler_container.cache_name()
+        };
+
         let pre_naga_key = if super::disk_cache::shader_cache_enabled() {
             match &stage.module.source {
                 super::ShaderModuleSource::Naga(_) => {
@@ -361,13 +380,8 @@ impl super::Device {
                     let mut h = super::disk_cache::Hasher128::new();
                     h.update_str("hz-prenaga-v1");
                     h.update_str(env!("CARGO_PKG_VERSION"));
-                    h.update_str(self.compiler_container.cache_name());
-                    h.update_bool(
-                        self.shared
-                            .private_caps
-                            .instance_flags
-                            .contains(wgt::InstanceFlags::DEBUG),
-                    );
+                    h.update_str(cache_compiler);
+                    h.update_bool(is_debug);
                     h.update_bool(self.shared.private_caps.workarounds.avoid_shader_debug_info);
                     naga_options.hash(&mut h);
                     h.update_u8(naga_stage as u8);
@@ -479,6 +493,7 @@ impl super::Device {
                     entry_point,
                     stage: naga_stage,
                     shader_model: naga_options.shader_model,
+                    low_opt_fxc,
                 }
             }
             super::ShaderModuleSource::HlslPassthrough(passthrough) => ShaderCacheKey {
@@ -486,6 +501,7 @@ impl super::Device {
                 entry_point: stage.entry_point.to_string(),
                 stage: naga_stage,
                 shader_model: naga_options.shader_model,
+                low_opt_fxc,
             },
             super::ShaderModuleSource::DxilPassthrough(passthrough) => {
                 return Ok(passthrough.shader.as_slice().into())
@@ -514,7 +530,7 @@ impl super::Device {
 
         // Horizon: a shader compiled in an earlier run comes from the disk.
         let disk_key = super::disk_cache::key(
-            self.compiler_container.cache_name(),
+            cache_compiler,
             key.shader_model.to_str(),
             naga::back::hlsl::shader_stage_to_hlsl_str(naga_stage),
             &key.entry_point,
@@ -530,6 +546,7 @@ impl super::Device {
                     &key.entry_point,
                     stage_bit,
                     &full_stage,
+                    low_opt_fxc,
                 )?;
                 super::disk_cache::put(disk_key, compiled.as_arc());
                 compiled

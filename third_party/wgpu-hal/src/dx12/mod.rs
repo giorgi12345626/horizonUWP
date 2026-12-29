@@ -1069,6 +1069,7 @@ pub(super) struct ShaderCacheKey {
     entry_point: String,
     stage: naga::ShaderStage,
     shader_model: naga::back::hlsl::ShaderModel,
+    low_opt_fxc: bool,
 }
 
 pub(super) struct ShaderCacheValue {

@@ -199,6 +199,17 @@ pub fn status() -> Status {
     }
 }
 
+/// Immediately reads `(used_mb, total_mb)` without the [`REFRESH`] cache.
+/// On Xbox UWP this queries the registered WinRT `MemoryManager` provider directly.
+pub fn sample_mb() -> Option<(u64, u64)> {
+    let reading = read()?;
+    if reading.total == 0 {
+        return None;
+    }
+    let used = reading.total.saturating_sub(reading.available);
+    Some((used >> 20, reading.total >> 20))
+}
+
 /// The memory left now, the tightest of the machine, the control group and the budget variable.
 /// External memory reading provider (used by UWP host to report exact AppContainer
 /// limits from `Windows::System::MemoryManager` on Xbox Dev Mode's 5 GiB cap).

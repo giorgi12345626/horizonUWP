@@ -1995,10 +1995,42 @@ impl Job {
     }
 }
 
+/// Deferred parameters for [`super::pack_shadow::ShadowTargets::new`], built in
+/// [`PackPost::new_with_progress`] only after `compile()` finishes and `spare` is dropped so
+/// shadow textures don't overlap FXC's peak heap usage.
+struct PendingShadowTargets {
+    config: horizon_shaders::Shadow,
+    formats: [wgpu::TextureFormat; SHADOW_COLORS],
+    colors: u16,
+    doubled: u16,
+    depth1: bool,
+    storage: u16,
+    pre_clear: u16,
+    copied: u16,
+    image_sink: bool,
+}
+
+impl PendingShadowTargets {
+    fn build(self, device: &wgpu::Device) -> super::pack_shadow::ShadowTargets {
+        super::pack_shadow::ShadowTargets::new(
+            device,
+            &self.config,
+            self.formats,
+            self.colors,
+            self.doubled,
+            self.depth1,
+            self.storage,
+            self.pre_clear,
+            self.copied,
+            self.image_sink,
+        )
+    }
+}
+
 /// Makes the pipelines of `jobs` across the bounded pipeline worker pool (16 MiB stacks, capped at
-/// 2 workers on UWP and 4 elsewhere): the driver compiles a big pack's programs in parallel without
-/// starving RAM or overflowing the default 2 MiB Windows/UWP thread stack. Returns the first
-/// non-optional pipeline wgpu or the driver refuses, with why; `None` when all are made.
+/// 1 worker on UWP and 4 elsewhere): on UWP jobs run serially on `"Shader pack"` to halve FXC's
+/// peak RAM while desktop builds compile in parallel. Returns the first non-optional pipeline wgpu
+/// or the driver refuses, with why; `None` when all are made.
 ///
 /// A refusal doesn't stop the others: every job is made, so that the serial rebuild `new` then
 /// runs finds the driver's shader cache warm instead of compiling the rest cold, one at a time.
@@ -2019,7 +2051,7 @@ fn compile(
     // Matches horizon_shaders::glsl::GLSL_PARSE_STACK (16 MiB) so naga HLSL lowering and FXC
     // D3DCompile never hit Windows/UWP's 2 MiB default thread stack ceiling.
     let stack_size = 16 << 20;
-    let max_workers = if cfg!(target_abi = "uwp") { 2 } else { 4 };
+    let max_workers = if cfg!(target_abi = "uwp") { 1 } else { 4 };
     let workers = jobs.len().min(max_workers).max(1);
     let next = AtomicUsize::new(0);
     let refused = std::sync::Mutex::new(None);
@@ -2029,9 +2061,29 @@ fn compile(
         let tasks: Vec<Box<dyn FnOnce() + Send + '_>> = (0..workers)
             .map(|_| {
                 Box::new(move || {
-                    while !cancel.load(Ordering::Relaxed)
-                        && let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed))
-                    {
+                    while !cancel.load(Ordering::Relaxed) {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = jobs.get(idx) else {
+                            break;
+                        };
+                        #[cfg(target_abi = "uwp")]
+                        {
+                            match horizon_threads::memory_budget::sample_mb() {
+                                Some((used_mb, total_mb)) => log::info!(
+                                    "shader pack: compiling [{}/{}] {} (mem {used_mb}/{total_mb} MiB)",
+                                    idx + 1,
+                                    jobs.len(),
+                                    job.label(),
+                                ),
+                                None => log::info!(
+                                    "shader pack: compiling [{}/{}] {}",
+                                    idx + 1,
+                                    jobs.len(),
+                                    job.label(),
+                                ),
+                            }
+                            log::logger().flush();
+                        }
                         if let Err(e) = job.create_checked(device) {
                             if job.is_optional() {
                                 log::debug!(
@@ -3293,19 +3345,27 @@ impl PackPost {
             adapter.get_downlevel_capabilities().flags,
         )?;
         let spare = (post.clone(), world.clone());
-        let (built, jobs) = Self::build(device, queue, adapter, post, screen, world, true, cancel)?;
+        let (mut built, jobs, pending_shadow_targets) =
+            Self::build(device, queue, adapter, post, screen, world, true, cancel)?;
         let refused = compile(device, &jobs, cancel, progress);
         // Some pipelines may be left unmade: the pack can't draw.
         if cancel.load(Ordering::Relaxed) {
             return Err(Refused::cancelled(built.notes));
         }
         let built = match refused {
-            None => built,
+            None => {
+                drop(jobs);
+                drop(spare);
+                if let Some(pending) = pending_shadow_targets {
+                    built.shadow_targets = Some(pending.build(device));
+                }
+                built
+            }
             Some((program, refused)) => {
                 log::warn!(
                     "shader pack: {program} was refused ({refused}): building it again a program at a time"
                 );
-                drop((built, jobs));
+                drop((built, jobs, pending_shadow_targets));
                 let (post, world) = spare;
                 Self::build(device, queue, adapter, post, screen, world, false, cancel)?.0
             }
@@ -3317,7 +3377,7 @@ impl PackPost {
         Ok(built)
     }
 
-    /// `new`'s work: with `defer`, the pipelines are left to make (the jobs returned).
+    /// `new`'s work: with `defer`, the pipelines and shadow targets are left to make.
     fn build(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -3327,7 +3387,7 @@ impl PackPost {
         world: World<'_>,
         defer: bool,
         cancel: &std::sync::atomic::AtomicBool,
-    ) -> Result<(Self, Vec<Job>), Refused> {
+    ) -> Result<(Self, Vec<Job>, Option<PendingShadowTargets>), Refused> {
         // What the pack's shaders need of its storage buffers, before its parts move out.
         let minimums = post.buffer_minimums();
         let features = device.features();
@@ -4198,7 +4258,8 @@ impl PackPost {
                         .any(|p| p.samplers.iter().any(|s| s.source == Source::ModDepth(idx)))
             })
             .collect();
-        let shadow_targets = shadow_formats.map(|f| {
+        let mut pending_shadow_targets = None;
+        let shadow_targets = shadow_formats.and_then(|f| {
             let shadow_passes = || every_pass().flat_map(|p| std::iter::once(p).chain(&p.compute));
             let colors = shadow_passes().fold(0u16, |m, p| {
                 let own = if p.group.shadow() {
@@ -4226,27 +4287,35 @@ impl PackPost {
             let depth1 = every_pass()
                 .flat_map(|p| &p.samplers)
                 .any(|s| matches!(s.source, Source::ShadowDepth(1, _)));
-            let t = super::pack_shadow::ShadowTargets::new(
-                device,
-                &shadow_config,
-                f,
-                colors,
-                shadow_doubled.get() & colors,
-                depth1,
-                storage,
-                storage | shadow_pre_read,
-                copied,
-                image_sink,
-            );
+            let size = shadow_config
+                .resolution
+                .clamp(1, device.limits().max_texture_dimension_2d);
+            let doubled_colors = shadow_doubled.get() & colors;
             notes.push(format!(
                 "shadow map {0}x{0} over {2} blocks, sunPathRotation {3}, shadowcolor buffers {colors:#b} (two textures: {4:#b}){1}",
-                t.size,
+                size,
                 if depth1 { ", shadowtex1" } else { "" },
                 shadow_config.distance,
                 shadow_config.sun_path_rotation,
-                shadow_doubled.get() & colors,
+                doubled_colors,
             ));
-            t
+            let pending = PendingShadowTargets {
+                config: shadow_config.clone(),
+                formats: f,
+                colors,
+                doubled: doubled_colors,
+                depth1,
+                storage,
+                pre_clear: storage | shadow_pre_read,
+                copied,
+                image_sink,
+            };
+            if defer {
+                pending_shadow_targets = Some(pending);
+                None
+            } else {
+                Some(pending.build(device))
+            }
         });
         log::info!(
             "shader pack: colortex buffers {:#b}, with two textures {:#b}",
@@ -4770,7 +4839,7 @@ impl PackPost {
             shadow_cache_eligible,
             shadow_lods_hash: 0,
         };
-        Ok((built, jobs))
+        Ok((built, jobs, pending_shadow_targets))
     }
 
     /// `Renderer::finish_sequence_frame`: the centre depth the finished frame copied.

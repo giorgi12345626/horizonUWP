@@ -40,27 +40,66 @@
 
 <h2 align="center">What this port adds</h2>
 
-- **Native Xbox UWP build:** compiled for `x86_64-uwp-windows-msvc` to run inside Xbox Series X|S Developer Mode (AppContainer).
+- **Native Xbox UWP build (DirectX 12 + HDR10):** compiled for `x86_64-uwp-windows-msvc` to run natively inside Xbox Series X|S Developer Mode (AppContainer).
 - **Low memory footprint:** tuned to stay comfortably within Xbox Dev Mode's RAM limits (under 1 GB in typical gameplay).
-- **Controller-first experience:** gamepad navigation, Microsoft account authentication, and Xbox-friendly UI adjustments.
-- **Full Horizon feature set:** vanilla Minecraft 26.4.1 survival/creative/hardcore, multiplayer &amp; LAN, Horizon mods and shader packs.
-
-For installation steps, `.appx` packaging, certificates, and asset setup, read **[README_XBOX.md](README_XBOX.md)**.
+- **Controller &amp; USB KBM support:** full Xbox gamepad navigation, native 4-motor vibration &amp; Impulse Triggers, built-in on-screen keyboard (OSK), and seamless hot-switching with physical USB mouse &amp; keyboard.
+- **Full Horizon feature set:** vanilla Minecraft 26.4.1 survival/creative/hardcore, multiplayer &amp; LAN, Horizon WASM mods (via Pulley64 with disk caching), resource packs, and shader packs.
 
 <h2 align="center">What you need</h2>
 
-- **An Xbox Series X|S with Developer Mode enabled** (and Xbox Device Portal access to install `.appx` packages).
-- **Your own legal copy of Minecraft: Java Edition (26.4.1).** Neither upstream Horizon nor this fork ships any Minecraft game files — you must supply assets generated from the copy you own.
-- **A Microsoft account** owning Minecraft: Java Edition for online play.
+- **An Xbox Series X|S with Developer Mode enabled** and access to **Xbox Device Portal** from a PC, phone, or browser on the same network.
+- **Your own legal copy of Minecraft: Java Edition (26.4.1).** Neither upstream Horizon nor this fork ships any Minecraft game files.
+- **Microsoft account (for online servers)** + your own Mojang-approved Azure Client ID, **or** play directly in **Offline Mode** (singleplayer &amp; offline servers).
+
+<h2 align="center">Quick Install Guide (Xbox Series X|S)</h2>
+
+1. **Enter Xbox Developer Mode**
+   - Install Microsoft's **Xbox Dev Mode** app from the Xbox Store and switch your console into Developer Mode.
+   - Open **Dev Home** and enable **Remote Access (Xbox Device Portal)**. Open the Device Portal URL shown on your console in a web browser on your PC or phone.
+2. **Download &amp; install the `.appx` package**
+   - Download the latest `.appx` (and `.cer` certificate if provided) from [GitHub Releases](https://github.com/giorgi12345626/horizonUWP/releases).
+   - In **Xbox Device Portal**, go to **My games &amp; apps → Add**, select the `.appx` file, and install it.
+3. **Set package type to `Game` (Required)**
+   - In **Dev Home**, highlight **Horizon Xbox**, press the **View** button on your controller, and choose **View details**.
+   - Change the package type from **App** to **Game**.
+   > [!WARNING]
+   > Skipping this step restricts RAM/GPU access and breaks native mouse/keyboard capture and controller handling. Always make sure Horizon Xbox is set to **Game**.
+4. **Launch &amp; complete initial setup**
+   - Start **Horizon Xbox** from Dev Home and follow the on-screen resource setup using your legal copy of Minecraft: Java Edition 26.4.1.
+   - For advanced asset setup, certificates, or building from source, see **[README_XBOX.md](README_XBOX.md)**.
+
+<h2 align="center">Online Play (<code>msa_client_id.txt</code>) &amp; Offline Mode</h2>
+
+- **Offline Mode (No setup required):** Works immediately out of the box for singleplayer worlds and offline servers — no Microsoft account or Client ID needed.
+- **Online Mode (Microsoft Account / Multiplayer servers like Hypixel):** Because this is an unofficial community fork, no Azure Client ID is bundled with the release. To sign in with your Microsoft account, provide your own Mojang-approved Azure Client ID using **either** of these two methods:
+
+**Option 1 — Enter directly in-game (easiest)**
+1. Launch **Horizon Xbox** and open the **Account** screen.
+2. Enter your Azure Client ID directly in the Client ID field.
+3. Follow the prompt to sign in via **`microsoft.com/link`** using the displayed device code.
+
+**Option 2 — Upload `msa_client_id.txt` via Xbox Device Portal**
+1. On your PC or phone, create a plain text file named **`msa_client_id.txt`** containing **only** your Azure Client ID (a single line — no quotes, labels, or extra spaces).
+2. Open **Xbox Device Portal → File explorer → `LocalAppData` → `Horizon Xbox` (`Microsoft.MicrosoftEdge.Horizon_...`) → `LocalState`**.
+3. Upload `msa_client_id.txt` directly into the `LocalState` folder (final path: `LocalState\msa_client_id.txt`).
+4. Relaunch the game and sign in via **`microsoft.com/link`**.
+
+<h2 align="center">Good to Know</h2>
+
+- **First launch &amp; installing new WASM mods:** The **first launch** after installing, updating, or adding new WASM mods compiles local DX12 shader caches (`LocalState\cache\dx12-shaders.bin`) and Pulley64 `.cwasm` mod caches (`LocalState\.horizon-cache\wasm`). Because of this, the first boot takes longer than usual and may close once due to the Xbox startup timeout (`0x8027025a`) — simply launch the game again, and every subsequent boot will load quickly from cache.
+- **Controls &amp; Cursor:**
+  - **Controller:** Uses Horizon's virtual `+` cursor in menus, supports native 4-motor Xbox rumble &amp; Impulse Triggers, and includes a built-in on-screen keyboard (OSK).
+  - **USB Mouse &amp; Keyboard:** Supported out of the box in `Game` mode with the native zero-latency Xbox hardware cursor, simultaneous LMB + RMB support, and automatic hot-switching with a controller.
+- **Mods, Resource Packs &amp; Shaders:** WASM mods can be installed directly from **Browse Mods**, and resource packs can be downloaded from the built-in **Modrinth** browser or added manually (standard Java Edition resource packs are supported).
+- **Reporting Bugs &amp; Logs:** If you encounter a crash or bug, open **Xbox Device Portal → File explorer → `LocalAppData` → `Horizon Xbox` → `LocalState\logs`** and attach `latest.log` (and `uwp-panic.log`, if present) when opening a [GitHub Issue](https://github.com/giorgi12345626/horizonUWP/issues).
 
 <h2 align="center">Contact &amp; Support</h2>
 
 - **Maintainer:** [@giorgi12345626](https://github.com/giorgi12345626)
 - **Bug reports &amp; feedback:** [GitHub Issues](https://github.com/giorgi12345626/horizonUWP/issues)
-<!-- TODO: Раскомментируй нужные пункты, когда будут реальные ссылки
-- **Community Discord (Xbox Port):** [Join server](https://discord.gg/YOUR_INVITE_CODE)
-- **Contact:** `your-email@example.com`
--->
+
+- **Community Discord (Xbox Port):** [Join server](https://discord.gg/nKrZgBZPQm)
+
 
 If you want to support development:
 - **Support the upstream Horizon engine (recommended):** [Open Collective](https://opencollective.com/horizonrust) — where the core Rust engine is built.

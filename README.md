@@ -40,10 +40,11 @@
 
 <h2 align="center">What this port adds</h2>
 
-- **Native Xbox UWP build (DirectX 12 + HDR10):** compiled for `x86_64-uwp-windows-msvc` to run natively inside Xbox Series X|S Developer Mode (AppContainer).
-- **Low memory footprint:** tuned to stay comfortably within Xbox Dev Mode's RAM limits (under 1 GB in typical gameplay).
-- **Controller &amp; USB KBM support:** full Xbox gamepad navigation, native 4-motor vibration &amp; Impulse Triggers, built-in on-screen keyboard (OSK), and seamless hot-switching with physical USB mouse &amp; keyboard.
-- **Full Horizon feature set:** vanilla Minecraft 26.4.1 survival/creative/hardcore, multiplayer &amp; LAN, Horizon WASM mods (via Pulley64 with disk caching), resource packs, and shader packs.
+- **Native Xbox UWP build (DirectX 12 + DXC + HDR10 PQ):** compiled for `x86_64-uwp-windows-msvc` to run natively inside Xbox Series X|S Developer Mode (AppContainer). Uses **DXC (`dxcompiler.dll` v1.9.2609, DXIL)** for ~2× faster startup compared to FXC (~13–14 s even on a cold DXC cache) with automatic fallback to FXC.
+- **High performance &amp; low memory footprint:** runs at **100+ FPS** in standard gameplay at high settings while staying **under 1 GB RAM** in vanilla (comfortably within Xbox Dev Mode's ~5 GB limit), with distant LOD support up to **1,000 chunks**.
+- **Native &amp; Java shader packs:** supports both native `.hshader` packs and **Java Iris/OptiFine `.zip` shader packs** (including heavy packs like **Solas Shader V3.10**), with a live compilation progress bar and persistent disk shader cache (`LocalState\cache\dx12-shaders.bin`).
+- **Controller &amp; USB KBM support:** zero-latency native Xbox hardware cursor for USB mouse (no duplicate cursor), simultaneous LMB + RMB without stuck buttons, clean chat &amp; search input (`T`, `/`, search boxes), plus Horizon's virtual `+` cursor, native 4-motor WGI vibration (grips + Impulse Triggers), and built-in on-screen keyboard (OSK) for gamepad with seamless hot-switching.
+- **Mods &amp; resource packs:** vanilla Minecraft 26.4.1 survival/creative/hardcore, multiplayer &amp; LAN, Horizon WASM mods (Pulley64 with disk `.cwasm` caching) via **Browse Mods**, and resource packs via the built-in **Modrinth** browser or manual Java resource packs.
 
 <h2 align="center">What you need</h2>
 
@@ -86,11 +87,12 @@
 
 <h2 align="center">Good to Know</h2>
 
-- **First launch &amp; installing new WASM mods:** The **first launch** after installing, updating, or adding new WASM mods compiles local DX12 shader caches (`LocalState\cache\dx12-shaders.bin`) and Pulley64 `.cwasm` mod caches (`LocalState\.horizon-cache\wasm`). Because of this, the first boot takes longer than usual and may close once due to the Xbox startup timeout (`0x8027025a`) — simply launch the game again, and every subsequent boot will load quickly from cache.
+- **First launch &amp; installing new WASM mods:** The **first launch** after installing, updating, or adding new WASM mods builds local DXC shader caches (`LocalState\cache\dx12-shaders.bin`) and Pulley64 `.cwasm` mod caches (`LocalState\.horizon-cache\wasm`). Because of this, the first boot takes longer than usual and may close once due to the Xbox startup timeout (`0x8027025a`) when installing a batch of new mods — simply launch the game again, and subsequent boots load quickly from cache.
 - **Controls &amp; Cursor:**
-  - **Controller:** Uses Horizon's virtual `+` cursor in menus, supports native 4-motor Xbox rumble &amp; Impulse Triggers, and includes a built-in on-screen keyboard (OSK).
-  - **USB Mouse &amp; Keyboard:** Supported out of the box in `Game` mode with the native zero-latency Xbox hardware cursor, simultaneous LMB + RMB support, and automatic hot-switching with a controller.
-- **Mods, Resource Packs &amp; Shaders:** WASM mods can be installed directly from **Browse Mods**, and resource packs can be downloaded from the built-in **Modrinth** browser or added manually (standard Java Edition resource packs are supported).
+  - **Controller:** Uses Horizon's virtual `+` cursor in menus, supports native 4-motor WGI vibration (grips + Impulse Triggers), and includes a built-in on-screen keyboard (OSK).
+  - **USB Mouse &amp; Keyboard:** Supported out of the box in `Game` mode with the zero-latency native Xbox hardware cursor (no duplicate cursor), chorded LMB + RMB without stuck buttons, clean chat/search input (`T`, `/`), and seamless hot-switching with a controller.
+- **Shader Packs &amp; Memory:** Place `.hshader` or Java Iris/OptiFine `.zip` shader packs in `LocalState\shaderpacks\`. Ultra-heavy Java shader packs (such as Solas Shader V3.10) combined with high render distances or 64x resource packs can use ~3–4 GB out of Xbox Dev Mode's ~5 GB memory ceiling — if you run low on memory (especially on Series S), lower render distance slightly or switch to a lighter pack.
+- **Mods &amp; Resource Packs:** WASM mods can be installed directly from **Browse Mods**, and resource packs can be downloaded from the built-in **Modrinth** browser or added manually to `LocalState\resourcepacks\`.
 - **Reporting Bugs &amp; Logs:** If you encounter a crash or bug, open **Xbox Device Portal → File explorer → `LocalAppData` → `Horizon Xbox` → `LocalState\logs`** and attach `latest.log` (and `uwp-panic.log`, if present) when opening a [GitHub Issue](https://github.com/giorgi12345626/horizonUWP/issues).
 
 <h2 align="center">Contact &amp; Support</h2>

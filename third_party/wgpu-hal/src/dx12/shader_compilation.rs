@@ -114,10 +114,6 @@ impl CompilerContainer {
         }
     }
 
-    pub(super) fn is_fxc(&self) -> bool {
-        matches!(self, CompilerContainer::Fxc(_))
-    }
-
     pub(super) fn compile(
         &self,
         device: &super::Device,
@@ -126,7 +122,6 @@ impl CompilerContainer {
         raw_ep: &str,
         stage_bit: wgt::ShaderStages,
         full_stage: &str,
-        low_opt_fxc: bool,
     ) -> Result<super::CompiledShader, crate::PipelineError> {
         match self {
             CompilerContainer::Fxc(CompilerFxc { fxc }) => compile_fxc(
@@ -137,7 +132,6 @@ impl CompilerContainer {
                 stage_bit,
                 full_stage,
                 fxc,
-                low_opt_fxc,
             ),
             CompilerContainer::DynamicDxc(CompilerDynamicDxc { compiler, .. })
             | CompilerContainer::StaticDxc(CompilerStaticDxc { compiler, .. }) => compile_dxc(
@@ -150,37 +144,6 @@ impl CompilerContainer {
                 compiler,
             ),
         }
-    }
-}
-
-/// Identifies Java shader-pack programs (`pack_post.rs`) on UWP so FXC compiles them with
-/// `D3DCOMPILE_OPTIMIZATION_LEVEL0` instead of default level 1, reducing FXC heap/unroll spikes
-/// on large packs without affecting Horizon's built-in shaders.
-pub(super) fn is_uwp_shader_pack_program(source_name: Option<&str>) -> bool {
-    #[cfg(not(target_abi = "uwp"))]
-    {
-        let _ = source_name;
-        false
-    }
-    #[cfg(target_abi = "uwp")]
-    {
-        let Some(name) = source_name else {
-            return false;
-        };
-        name == "shadow"
-            || name == "final"
-            || name.starts_with("shadowcomp")
-            || name.starts_with("shadow_")
-            || name.starts_with("shadow ")
-            || name.starts_with("gbuffers_")
-            || name.starts_with("prepare")
-            || name.starts_with("deferred")
-            || name.starts_with("composite")
-            || name.starts_with("dh_")
-            || name.starts_with("clrwl_")
-            || name.starts_with("world")
-            || name.starts_with("setup")
-            || name.starts_with("begin")
     }
 }
 
@@ -266,7 +229,6 @@ impl FxcLib {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compile_fxc(
     device: &super::Device,
     source: &str,
@@ -275,7 +237,6 @@ fn compile_fxc(
     stage_bit: wgt::ShaderStages,
     full_stage: &str,
     fxc: &FxcLib,
-    low_opt_fxc: bool,
 ) -> Result<super::CompiledShader, crate::PipelineError> {
     profiling::scope!("compile_fxc");
     let mut compile_flags = Fxc::D3DCOMPILE_ENABLE_STRICTNESS;
@@ -286,8 +247,6 @@ fn compile_fxc(
         .contains(wgt::InstanceFlags::DEBUG)
     {
         compile_flags |= Fxc::D3DCOMPILE_DEBUG | Fxc::D3DCOMPILE_SKIP_OPTIMIZATION;
-    } else if low_opt_fxc {
-        compile_flags |= Fxc::D3DCOMPILE_OPTIMIZATION_LEVEL0;
     }
 
     let mut shader_data = None;

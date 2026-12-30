@@ -10,6 +10,7 @@ param(
     [string]$PfxPassword = "HorizonDevPass!",
     [string]$FactsZipPath = "",
     [string]$WasmStdPath = "",
+    [string]$DxcDllPath = "",
     [switch]$SkipBuild,
     [switch]$SkipSign
 )
@@ -147,6 +148,15 @@ if ($FactsZipPath) {
     Copy-Item $ResolvedFacts $StagedFacts -Force
     $factsMb = [math]::Round((Get-Item $StagedFacts).Length / 1MB, 2)
     Write-Host "Bundled facts archive: $StagedFacts ($factsMb MB)"
+}
+
+if ($DxcDllPath) {
+    if (-not (Test-Path $DxcDllPath)) { throw "Provided -DxcDllPath not found: $DxcDllPath" }
+    $ResolvedDxc = (Resolve-Path $DxcDllPath).Path
+    $StagedDxc = Join-Path $StageDir "dxcompiler.dll"
+    Copy-Item $ResolvedDxc $StagedDxc -Force
+    $dxcMb = [math]::Round((Get-Item $StagedDxc).Length / 1MB, 2)
+    Write-Host "Bundled DXC compiler: $StagedDxc ($dxcMb MB)"
 }
 
 # Copy VC++ UWP Store CRT runtime DLLs if available (optional sideload aid)

@@ -738,7 +738,13 @@ impl Post {
         pack: bool,
     ) -> Option<(wgpu::TextureView, wgpu::TextureView)> {
         if self.scale == 1.0 && !self.antialias && !self.taa_on && !always {
-            self.target = None;
+            let had_target = self.target.take().is_some();
+            #[cfg(target_abi = "uwp")]
+            if had_target {
+                let _ = super::gpu_wait::wait(device, None, None);
+            }
+            #[cfg(not(target_abi = "uwp"))]
+            let _ = had_target;
             return None;
         }
         // The old target goes first: a slider drag would otherwise hold the old and the new
@@ -753,7 +759,13 @@ impl Post {
             {
                 break;
             }
-            self.target = None;
+            let had_target = self.target.take().is_some();
+            #[cfg(target_abi = "uwp")]
+            if had_target {
+                let _ = super::gpu_wait::wait(device, None, None);
+            }
+            #[cfg(not(target_abi = "uwp"))]
+            let _ = had_target;
             // Errors raised are fatal, so catch an out-of-memory one and scale down. A texture
             // that failed is invalid, so its view fails validation too: catch that as well.
             let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);

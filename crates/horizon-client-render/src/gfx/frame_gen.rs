@@ -196,11 +196,22 @@ impl FrameGen {
     /// There was no room for its frames or targets: stopped, nothing it made is kept, and it
     /// is off until the surface is configured again.
     pub(super) fn out_of_room(&mut self) {
+        self.release();
+        self.no_room = true;
+    }
+
+    /// Stops frame generation and releases its GPU targets, motion tracker and pipelines so idle
+    /// FSR 3.1 resources do not stay pinned in memory. Returns `true` if any GPU state was held.
+    pub(super) fn release(&mut self) -> bool {
+        let had_gpu = self.presenter.is_some()
+            || self.gpu.is_some()
+            || self.offscreen_generated.is_some()
+            || self.motion.is_some();
         self.stop();
         self.gpu = None;
         self.offscreen_generated = None;
         self.motion = None;
-        self.no_room = true;
+        had_gpu
     }
 
     /// Ends frame generation's frames and present thread: before the surface is

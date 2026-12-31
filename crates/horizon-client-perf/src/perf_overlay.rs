@@ -133,12 +133,16 @@ impl FrameGraph {
         let mut sum_gpu = 0.0f32;
         let mut sum_wait = 0.0f32;
         let mut worst = 0.0f32;
+        let mut worst_cpu = 0.0f32;
+        let mut worst_gpu = 0.0f32;
         for &(f, c, g, w) in &self.frames {
             sum_frame += f;
             sum_cpu += c;
             sum_gpu += g;
             sum_wait += w;
             worst = worst.max(f);
+            worst_cpu = worst_cpu.max(c);
+            worst_gpu = worst_gpu.max(g);
         }
         let inv_n = 1.0 / self.frames.len() as f32;
         let (frame, cpu, gpu, wait) = (
@@ -159,37 +163,50 @@ impl FrameGraph {
         let mut line1 = StackStr::<64>::new();
         let _ = write!(line1, "frame {frame:.1} ms  max {worst:.1}");
         let lines = [line0.as_str(), line1.as_str()];
-        // The times on a line of their own, each right-aligned in a slot as wide as the widest
+        // The times on lines of their own, each right-aligned in a slot as wide as the widest
         // two-digit time, so neither they nor the box move as they change.
         let mut cpu_s = StackStr::<16>::new();
         let mut gpu_s = StackStr::<16>::new();
         let mut wait_s = StackStr::<16>::new();
+        let mut cpu_max_s = StackStr::<16>::new();
+        let mut gpu_max_s = StackStr::<16>::new();
         let _ = write!(cpu_s, "{cpu:.1}");
         let _ = write!(gpu_s, "{gpu:.1}");
         let _ = write!(wait_s, "{wait:.1}");
+        let _ = write!(cpu_max_s, "{worst_cpu:.1}");
+        let _ = write!(gpu_max_s, "{worst_gpu:.1}");
         let times = [
             ("cpu ", cpu_s.as_str()),
             ("  gpu ", gpu_s.as_str()),
             ("  wait ", wait_s.as_str()),
+        ];
+        let max_times = [
+            ("max  cpu ", cpu_max_s.as_str()),
+            ("  gpu ", gpu_max_s.as_str()),
         ];
         let digit = DIGITS
             .iter()
             .map(|d| atlas.font.width(d))
             .fold(0.0f32, f32::max);
         let min_slot = 3.0 * digit + atlas.font.width(".");
-        let time_widths = times.map(|(label, value)| {
+        let ms_width = atlas.font.width(" ms");
+        let measure_row = |label: &str, value: &str| {
             let lw = atlas.font.width(label);
             let vw = atlas.font.width(value);
             (lw, vw, min_slot.max(vw))
-        });
+        };
+        let time_widths = times.map(|(label, value)| measure_row(label, value));
         let times_width =
-            time_widths.iter().map(|&(lw, _, sw)| lw + sw).sum::<f32>() + atlas.font.width(" ms");
-        let rows = lines.len() + 1;
+            time_widths.iter().map(|&(lw, _, sw)| lw + sw).sum::<f32>() + ms_width;
+        let max_time_widths = max_times.map(|(label, value)| measure_row(label, value));
+        let max_times_width =
+            max_time_widths.iter().map(|&(lw, _, sw)| lw + sw).sum::<f32>() + ms_width;
+        let rows = lines.len() + 2;
         let width = 120.0f32.max(
             lines
                 .iter()
                 .map(|l| atlas.font.width(l))
-                .fold(times_width, f32::max)
+                .fold(times_width.max(max_times_width), f32::max)
                 + 6.0,
         );
         let x = batch.width - width - 2.0;
@@ -229,6 +246,14 @@ impl FrameGraph {
                 batch.text_with_scratch(atlas, value, tx - vw, y, grey, true, &mut scratch);
             }
             batch.text_with_scratch(atlas, " ms", tx, y, grey, true, &mut scratch);
+            let y_max = y + 10.0;
+            let mut tx_max = x + 3.0;
+            for (&(label, value), &(lw, vw, sw)) in max_times.iter().zip(&max_time_widths) {
+                batch.text_with_scratch(atlas, label, tx_max, y_max, grey, true, &mut scratch);
+                tx_max += lw + sw;
+                batch.text_with_scratch(atlas, value, tx_max - vw, y_max, grey, true, &mut scratch);
+            }
+            batch.text_with_scratch(atlas, " ms", tx_max, y_max, grey, true, &mut scratch);
         });
         if mode != Overlay::Graph {
             return;

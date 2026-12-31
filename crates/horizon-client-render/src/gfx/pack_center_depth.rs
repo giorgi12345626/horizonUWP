@@ -135,6 +135,12 @@ impl CenterDepth {
         }
     }
 
+    /// Drops the cached bind group holding `depthtex0` so the old depth texture can be freed
+    /// before a resized replacement is allocated.
+    pub fn forget_group(&mut self) {
+        self.group = None;
+    }
+
     /// Loads the centre texel of `depth` (a `Depth32Float` texture that can be bound) and
     /// copies it into a free slot; with none free (the GPU is behind), this frame is skipped.
     pub fn copy(

@@ -709,9 +709,10 @@ impl Oit {
         !self.no_room && self.targets.as_ref().is_some_and(|t| t.size == size)
     }
 
-    /// Lets the targets go while it is off for want of room (`no_room`).
-    pub fn let_go(&mut self) {
-        self.targets = None;
+    /// Lets the targets go while OIT is off (`no_room` or inactive). Returns `true` if targets
+    /// were allocated and released.
+    pub fn let_go(&mut self) -> bool {
+        self.targets.take().is_some()
     }
 
     /// Writes this frame's projection, and makes the depths the water mask and the clouds

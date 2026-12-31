@@ -6582,6 +6582,17 @@ impl PackPost {
                 c.portal_groups.clear();
             }
         }
+        self.export_depth_group = None;
+        if let Some(center) = &mut self.center_depth {
+            center.forget_group();
+        }
+        self.blit_group = None;
+    }
+
+    /// Drops the cached blit bind group holding `world_post`'s colour and depth views so the old
+    /// `WorldTarget` can be released before `world_post.prepare` allocates a resized replacement.
+    pub(super) fn forget_world_blit(&mut self) {
+        self.blit_group = None;
     }
 
     /// The accepted shadow-cache eligibility conditions, shared with frame initialization.

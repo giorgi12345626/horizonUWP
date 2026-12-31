@@ -3554,7 +3554,7 @@ impl Renderer {
     /// [`BlockInstances::usable`] says no.
     pub fn instances_blocks(&self) -> bool {
         self.core_models.is_none()
-            && !self.frame_gen.on
+            && !self.frame_gen_eligible()
             && !self.draws_motion_guide()
             && BlockInstances::usable(&self.device.limits())
     }
@@ -7165,6 +7165,8 @@ impl Renderer {
         // A lost device never configures it (wgpu errs before its own wait).
         if !device_lost.load(std::sync::atomic::Ordering::Relaxed) {
             gpu_wait::before_surface_change(device);
+            #[cfg(target_abi = "uwp")]
+            let _ = gpu_wait::wait(device, None, None);
         }
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -7339,6 +7341,26 @@ impl Renderer {
             .map(entity_skin::EntitySkin::stored)
     }
 
+    /// Whether frame generation is enabled and not blocked by a standing incompatibility
+    /// (unsupported GPU, active Java `shaders/` pack, disallowed native pack, or uncopyable
+    /// surface). Transient pauses (menu blur, title screen) do not flip this off.
+    fn frame_gen_eligible(&self) -> bool {
+        self.frame_gen.on
+            && self.frame_gen.supported
+            && !(self.frame_gen.paused || self.frame_gen.refused || self.frame_gen.no_room)
+            // Without HDR, the frame is the surface's format, except a native pack's float
+            // frame, which draws through a readback stand-in.
+            && (self.hdr.as_ref()).map_or(
+                self.executor.is_some()
+                    || self.output.frame.format == self.config.format.remove_srgb_suffix(),
+                hdr::Hdr::layered,
+            )
+            && self.pack_post.as_ref().is_none_or(|p| p.1.is_none())
+            && (self.executor.is_none() || frame_gen::native_pack_allowed())
+            && (self.surface.is_none()
+                || self.config.usage.contains(wgpu::TextureUsages::COPY_DST))
+    }
+
     /// Whether ordinary entity models may be posed on the GPU (`Frame::skin`, `entity_skin::poses`).
     /// Not while the ray scene has the entity layer (`traces_entities`): its BLAS is built from
     /// the CPU-posed vertices.
@@ -7349,7 +7371,7 @@ impl Renderer {
             // So is the motion guide's entities' motion (#16011, until it matches posed ones).
             && !self.draws_motion_guide()
             && entity_skin::poses(
-                self.frame_gen.on,
+                self.frame_gen_eligible(),
                 (self.pack_post.as_ref())
                     .map(|(_, p)| p.as_ref().is_some_and(|p| p.skins_entities())),
                 self.executor.is_some(),
@@ -7367,7 +7389,7 @@ impl Renderer {
         particle_expand::wanted()
             && self.pack_post.as_ref().is_none_or(|p| p.1.is_none())
             && self.executor.is_none()
-            && !self.frame_gen.on
+            && !self.frame_gen_eligible()
             && !self.traces_entities()
             && !native_render::needs().entity_spans
             && !native_render::world_drawn_hooked()
@@ -7402,7 +7424,13 @@ impl Renderer {
     /// Frame generation on or off (FSR 3.1's frame interpolation).
     pub fn set_frame_generation(&mut self, on: bool) {
         if !on {
-            self.frame_gen.stop();
+            let released = self.frame_gen.release();
+            #[cfg(target_abi = "uwp")]
+            if released {
+                let _ = gpu_wait::wait(&self.device, None, None);
+            }
+            #[cfg(not(target_abi = "uwp"))]
+            let _ = released;
         }
         self.frame_gen.on = on;
     }
@@ -8334,25 +8362,13 @@ impl Renderer {
         // offscreen frames carry it and it is allowed unless HORIZON_FRAMEGEN_NATIVE_PACK=0),
         // HDR output without the HUD's layer (or the float frame HDR was started with) or
         // the title screen.
+        let fg_eligible = self.frame_gen_eligible();
         let fg = !frame.gui_only
             && self.frame_export.is_none()
-            && self.frame_gen.on
-            && self.frame_gen.supported
-            && !(self.frame_gen.paused || self.frame_gen.refused || self.frame_gen.no_room)
-            // Without HDR, the frame is the surface's format, except a native pack's float
-            // frame, which draws through a readback stand-in.
-            && (self.hdr.as_ref()).map_or(
-                self.executor.is_some()
-                    || self.output.frame.format == self.config.format.remove_srgb_suffix(),
-                hdr::Hdr::layered,
-            )
+            && fg_eligible
             && !frame.title
             && frame.menu_blur.is_none()
-            && frame.hud.blur_regions(0..u32::MAX).next().is_none()
-            && self.pack_post.as_ref().is_none_or(|p| p.1.is_none())
-            && (self.executor.is_none() || frame_gen::native_pack_allowed())
-            && (self.surface.is_none()
-                || self.config.usage.contains(wgpu::TextureUsages::COPY_DST));
+            && frame.hud.blur_regions(0..u32::MAX).next().is_none();
         // Why frame generation stayed off while the player asked for it, once per
         // condition change: a wrong-looking refusal is otherwise invisible.
         if !fg && self.frame_gen.on && self.frame_export.is_none() && !frame.title {
@@ -8391,6 +8407,14 @@ impl Renderer {
         }
         if fg {
             self.frame_gen.logged_refusal = None;
+        } else if !fg_eligible {
+            let released = self.frame_gen.release();
+            #[cfg(target_abi = "uwp")]
+            if released {
+                let _ = gpu_wait::wait(&self.device, None, None);
+            }
+            #[cfg(not(target_abi = "uwp"))]
+            let _ = released;
         } else {
             self.frame_gen.stop();
         }
@@ -10175,15 +10199,19 @@ impl Renderer {
         // whether improved transparency has the room for its targets.
         let world_window = [self.config.width, self.config.height];
         let world_always = pack_reads_world || fg || msaa_on;
-        // Release occlusion culling's retained depth view and Hi-Z pyramid before
-        // `world_post.prepare` drops and replaces a scaled target so the old
-        // depth texture's memory is freed before allocating the replacement.
+        // Release occlusion culling's retained depth view and Hi-Z pyramid (and a shader pack's
+        // cached world blit bind group) before `world_post.prepare` drops and replaces a scaled
+        // target so the old target's memory is freed before allocating the replacement.
         if self
             .world_post
             .will_replace_target(world_window, world_always, pack_post)
-            && let Some(cull) = &mut self.cull
         {
-            cull.forget_depth();
+            if let Some(cull) = &mut self.cull {
+                cull.forget_depth();
+            }
+            if let Some((_, Some(post))) = &mut self.pack_post {
+                post.forget_world_blit();
+            }
         }
         let scaled = self
             .world_post
@@ -10251,12 +10279,20 @@ impl Renderer {
                 })
                 .fit(&self.device, size);
         }
-        // Off for want of room (#13624): its targets are let go until the size changes.
+        // Off for want of room (#13624), or while OIT is inactive (disabled, or superseded by a
+        // shader pack): let its targets go so they do not stay pinned in GPU memory.
+        let oit_inactive = !self.improved_transparency_runs();
         if !oit_on
             && let Some(oit) = &mut self.oit
-            && oit.no_room
+            && (oit.no_room || oit_inactive)
         {
-            oit.let_go();
+            let released = oit.let_go();
+            #[cfg(target_abi = "uwp")]
+            if released {
+                let _ = gpu_wait::wait(&self.device, None, None);
+            }
+            #[cfg(not(target_abi = "uwp"))]
+            let _ = released;
         }
         self.cracks_transparent = oit_on && !hdr_gain;
         // The particle quads the game handed over as records (`stage_particle_quads`) go where

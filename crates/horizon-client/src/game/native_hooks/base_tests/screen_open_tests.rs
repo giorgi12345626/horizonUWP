@@ -290,6 +290,8 @@ fn open_mod_settings_opens_only_the_calling_mods_page_and_returns_to_the_world()
                     .collect(),
                 ..Default::default()
             }),
+            source_path: None,
+            is_wasm: false,
         };
         game.settings.mods.installed.push(row("demo", true));
         game.settings.mods.installed.push(row("empty", false));

@@ -31,7 +31,10 @@ const ICON: i32 = 24;
 const ROW_H: i32 = ICON + 4;
 /// The tallest the panel's image gets.
 const BANNER_H: i32 = 50;
-/// The panel's button row.
+/// The panel's button row(s).
+#[cfg(target_abi = "uwp")]
+const BUTTONS_H: i32 = 50;
+#[cfg(not(target_abi = "uwp"))]
 const BUTTONS_H: i32 = 26;
 const MAIN_PAD: i32 = 4;
 /// The preferred width of both columns, including the info panel's frame.
@@ -57,6 +60,10 @@ pub enum Action {
     Back,
     /// Config: the settings page of the native mod at this index of `ModList::installed`.
     Config(usize),
+    /// Enable or disable the installed mod at this index of `ModList::installed` (Xbox UWP).
+    Toggle(usize),
+    /// Delete the user mod at this index of `ModList::installed` (Xbox UWP, after confirmation).
+    Delete(usize),
     /// Homepage, Issues or the license: this link, through a confirmation.
     Link(String),
     /// A click to copy the mod id or version.
@@ -82,6 +89,15 @@ struct Entry {
     index: Option<usize>,
     /// It has a settings page for Config to open.
     config: bool,
+    /// Whether this mod is currently enabled in `ModList`.
+    #[cfg_attr(not(target_abi = "uwp"), allow(dead_code))]
+    enabled: bool,
+    /// Whether this mod can be toggled on/off from the Mods screen on Xbox UWP.
+    #[cfg_attr(not(target_abi = "uwp"), allow(dead_code))]
+    toggleable: bool,
+    /// Whether this mod came from a user file/folder in `horizon-mods/` and can be deleted.
+    #[cfg_attr(not(target_abi = "uwp"), allow(dead_code))]
+    removable: bool,
     /// Why it is not running, or that it is not on; stays above the scroller.
     status: Option<Text>,
     /// Dependency-policy notices, independently scrollable below the status.
@@ -169,6 +185,9 @@ struct Geo {
     list: [i32; 4],
     /// The scrolling part of the info panel.
     panel: [i32; 4],
+    /// Enable/Disable and Delete (Xbox UWP, above `buttons`).
+    #[cfg(target_abi = "uwp")]
+    manage: [[i32; 4]; 2],
     /// Homepage, Issues and Config.
     buttons: [[i32; 4]; 3],
     /// Open Mods Folder and Back.
@@ -237,6 +256,18 @@ fn field(key: &str, value: &str, underlined: bool) -> Text {
     })
 }
 
+/// UI state preserved when rebuilding [`ModsScreen`] after toggling or deleting a mod.
+#[derive(Clone, Debug)]
+pub struct ModsScreenState {
+    selected_key: Option<(String, String)>,
+    selected_pos: Option<usize>,
+    list_scroll: f64,
+    panel_scroll: f64,
+    search: String,
+    descending: bool,
+    pub restart_required: bool,
+}
+
 /// The Mods screen and its state.
 #[derive(Clone, Debug)]
 pub struct ModsScreen {
@@ -257,6 +288,11 @@ pub struct ModsScreen {
     /// The panel's contents' height as last drawn, for scrolling.
     panel_content: Cell<i32>,
     panel_pinned: Cell<i32>,
+    /// `ModList::installed` index awaiting a second Delete click (`Confirm?`).
+    #[cfg_attr(not(target_abi = "uwp"), allow(dead_code))]
+    confirm_delete: Option<usize>,
+    /// Whether a mod change in this session requires restarting Horizon Xbox.
+    restart_required: bool,
 }
 
 impl ModsScreen {
@@ -293,10 +329,15 @@ impl ModsScreen {
             if let Some(png) = png {
                 icons.insert(key.clone(), png);
             }
+            let is_on = mods.is_on(index);
             let status = if let Some(problem) = &installed.problem {
                 Some(Text::literal(problem.clone()).with_color(RED))
-            } else if !mods.is_on(index) {
-                Some(tr("horizon.mods.screen.off").with_color(d::GRAY))
+            } else if !is_on {
+                #[cfg(target_abi = "uwp")]
+                let off_key = "horizon.mods.screen.off_uwp";
+                #[cfg(not(target_abi = "uwp"))]
+                let off_key = "horizon.mods.screen.off";
+                Some(tr(off_key).with_color(d::GRAY))
             } else {
                 None
             };
@@ -340,6 +381,11 @@ impl ModsScreen {
                     .native
                     .as_ref()
                     .is_some_and(|page| !page.settings.is_empty() || !page.mappings.is_empty()),
+                enabled: is_on,
+                toggleable: !installed.id.is_empty()
+                    && !installed.dev
+                    && (installed.source_path.is_some() || installed.native.is_some()),
+                removable: installed.source_path.is_some(),
                 status,
                 note,
             });
@@ -362,10 +408,64 @@ impl ModsScreen {
             panel: Scroll::default(),
             panel_content: Cell::new(0),
             panel_pinned: Cell::new(0),
+            confirm_delete: None,
+            restart_required: false,
         };
         screen.place();
         screen.refresh();
         screen
+    }
+
+    pub fn set_restart_required(&mut self, required: bool) {
+        self.restart_required = required;
+    }
+
+    pub fn save_state(&self) -> ModsScreenState {
+        let selected_key = self.current().map(|e| (e.id.clone(), e.name.clone()));
+        let selected_pos = self
+            .selected
+            .and_then(|s| self.shown.iter().position(|&i| i == s));
+        ModsScreenState {
+            selected_key,
+            selected_pos,
+            list_scroll: self.list.amount,
+            panel_scroll: self.panel.amount,
+            search: self.search.value.clone(),
+            descending: self.descending,
+            restart_required: self.restart_required,
+        }
+    }
+
+    pub fn restore_state(&mut self, state: ModsScreenState) {
+        self.search.value = state.search;
+        self.descending = state.descending;
+        self.restart_required = state.restart_required;
+        self.confirm_delete = None;
+        self.refresh();
+        let matched = state.selected_key.as_ref().and_then(|(id, name)| {
+            self.shown.iter().copied().find(|&i| {
+                let e = &self.entries[i];
+                if !id.is_empty() {
+                    e.id == *id
+                } else {
+                    e.id.is_empty() && e.name == *name
+                }
+            })
+        });
+        if let Some(entry) = matched {
+            self.selected = Some(entry);
+            self.list.amount = state.list_scroll;
+            self.panel.amount = state.panel_scroll;
+        } else if let Some(pos) = state.selected_pos
+            && !self.shown.is_empty()
+        {
+            self.selected = Some(self.shown[pos.min(self.shown.len() - 1)]);
+            self.list.amount = state.list_scroll;
+            self.panel.amount = 0.0;
+        } else {
+            self.list.amount = state.list_scroll;
+        }
+        self.clamp_scrolls();
     }
 
     fn geo(&self) -> Geo {
@@ -382,6 +482,13 @@ impl ModsScreen {
         let view = (content - BUTTONS_H).max(0);
         let button_w = (panel_w / 3 - 1).max(0);
         let gap = (panel_w + 2 * FRAME_PAD - 3 * button_w) / 4;
+        #[cfg(target_abi = "uwp")]
+        let manage = {
+            let manage_gap = 4;
+            let manage_w = ((panel_w - manage_gap) / 2).max(0);
+            let manage_y = HEADER_H + view + 6;
+            [0, 1].map(|i| [panel_x + i * (manage_w + manage_gap), manage_y, manage_w, CONTROL_H])
+        };
         let button_y = HEADER_H + view + (BUTTONS_H - CONTROL_H);
         let footer_w = ((self.width - 4) / 2).clamp(1, 150);
         let footer_x = (self.width - (2 * footer_w + 4)) / 2;
@@ -396,6 +503,8 @@ impl ModsScreen {
                 (content - CONTROL_H - 5).max(0),
             ],
             panel: [panel_x, HEADER_H, panel_w, view],
+            #[cfg(target_abi = "uwp")]
+            manage,
             buttons: [0, 1, 2].map(|i| {
                 [
                     panel_x - FRAME_PAD + gap + i * (button_w + gap),
@@ -449,12 +558,14 @@ impl ModsScreen {
         if self.selected != before {
             self.panel.amount = 0.0;
         }
+        self.confirm_delete = None;
         self.shown = shown;
         self.clamp_scrolls();
     }
     fn select(&mut self, entry: usize) {
         if self.selected != Some(entry) {
             self.panel.amount = 0.0;
+            self.confirm_delete = None;
         }
         self.selected = Some(entry);
     }
@@ -654,6 +765,18 @@ impl ModsScreen {
             });
             y += 9 * rows + 9;
         }
+        if self.restart_required {
+            let notice = lines(tr("horizon.mods.screen.restart_required").with_color(GOLD));
+            let rows = notice.len() as i32;
+            out.push(Placed {
+                y,
+                kind: Kind::Lines {
+                    lines: notice,
+                    centered: true,
+                },
+            });
+            y += 9 * rows + 9;
+        }
         let pinned = y;
         if let Some(note) = &e.note {
             let note = d::label_lines(m, note, width - 12, usize::MAX, &Style::default());
@@ -754,6 +877,7 @@ impl ModsScreen {
         for (i, r) in g.footer.into_iter().enumerate() {
             if hit(r, x, y) {
                 self.search.focused = false;
+                self.confirm_delete = None;
                 let action = if i == 0 {
                     #[cfg(target_abi = "uwp")]
                     {
@@ -772,6 +896,7 @@ impl ModsScreen {
         if hit(g.search, x, y) {
             self.search.focused = true;
             self.list_focused = false;
+            self.confirm_delete = None;
             self.search.click(m, x, false, false);
             return (Action::None, false);
         }
@@ -784,6 +909,7 @@ impl ModsScreen {
         let [lx, _, lw, lh] = g.list;
         if hit(g.list, x, y) {
             self.list_focused = true;
+            self.confirm_delete = None;
             let scrollable = Scroll::max(self.list_content(), lh) > 0;
             if scrollable && x >= f64::from(lx + lw - SCROLLBAR_W) {
                 self.list.held = Some(y);
@@ -794,9 +920,43 @@ impl ModsScreen {
             }
             return (Action::None, false);
         }
-        let Some(e) = self.current() else {
+        let Some(e) = self.current().cloned() else {
+            self.confirm_delete = None;
             return (Action::None, false);
         };
+        #[cfg(target_abi = "uwp")]
+        for (i, r) in g.manage.into_iter().enumerate() {
+            if !hit(r, x, y) {
+                continue;
+            }
+            if self.in_world {
+                self.confirm_delete = None;
+                return (Action::None, false);
+            }
+            let Some(index) = e.index else {
+                self.confirm_delete = None;
+                return (Action::None, false);
+            };
+            if i == 0 {
+                self.confirm_delete = None;
+                return if e.toggleable {
+                    (Action::Toggle(index), true)
+                } else {
+                    (Action::None, false)
+                };
+            }
+            if !e.removable {
+                self.confirm_delete = None;
+                return (Action::None, false);
+            }
+            if self.confirm_delete == Some(index) {
+                self.confirm_delete = None;
+                return (Action::Delete(index), true);
+            }
+            self.confirm_delete = Some(index);
+            return (Action::None, true);
+        }
+        self.confirm_delete = None;
         for (i, r) in g.buttons.into_iter().enumerate() {
             if !hit(r, x, y) {
                 continue;
@@ -815,7 +975,6 @@ impl ModsScreen {
         if !hit(g.panel, x, y) {
             return (Action::None, false);
         }
-        let e = e.clone();
         let (items, content, _, pinned) = self.panel_items(m, &e);
         self.panel_content.set(content);
         self.panel_pinned.set(pinned);
@@ -1069,8 +1228,78 @@ impl ModsScreen {
                 content - pinned,
                 view - pinned,
             );
+        } else if self.restart_required && view > 0 {
+            let notice = d::label_lines(
+                m,
+                &tr("horizon.mods.screen.restart_required").with_color(GOLD),
+                panel_w,
+                ROWS,
+                &Style::default(),
+            );
+            out.push(Draw::Scissor {
+                x0: px - FRAME_PAD,
+                y0: py,
+                x1: px + panel_w + FRAME_PAD,
+                y1: py + view,
+            });
+            for (i, (line, w)) in notice.iter().enumerate() {
+                let x = px + (panel_w - w) / 2;
+                d::text(
+                    &mut out,
+                    line.clone(),
+                    x,
+                    py + FRAME_PAD + MAIN_PAD + 9 * i as i32,
+                    d::WHITE,
+                    true,
+                );
+            }
+            out.push(Draw::NoScissor);
         }
         let e = selected;
+        #[cfg(target_abi = "uwp")]
+        {
+            let toggle_active = !self.in_world && e.is_some_and(|e| e.index.is_some() && e.toggleable);
+            let toggle_label = if e.is_some_and(|e| e.enabled) {
+                tr("horizon.mods.screen.disable")
+            } else {
+                tr("horizon.mods.screen.enable")
+            };
+            let delete_active = !self.in_world && e.is_some_and(|e| e.index.is_some() && e.removable);
+            let confirming = delete_active
+                && e.and_then(|e| e.index)
+                    .is_some_and(|idx| self.confirm_delete == Some(idx));
+            let delete_label = if confirming {
+                tr("horizon.mods.screen.confirm_delete").with_color(RED)
+            } else {
+                tr("horizon.mods.screen.delete")
+            };
+            for ((r, active), text) in g
+                .manage
+                .into_iter()
+                .zip([toggle_active, delete_active])
+                .zip([toggle_label, delete_label])
+            {
+                let hover = d::inside(mouse, r[0], r[1], r[2], r[3]);
+                crate::widgets::widget_cursor(hover, active);
+                crate::widgets::record(
+                    &text.plain(),
+                    [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32],
+                    active,
+                );
+                d::button(
+                    &mut out,
+                    m,
+                    &text,
+                    r[0],
+                    r[1],
+                    r[2],
+                    r[3],
+                    active,
+                    hover && active,
+                    now_ms,
+                );
+            }
+        }
         let enabled = [
             e.is_some_and(|e| e.homepage.is_some()),
             e.is_some_and(|e| e.issues.is_some()),

@@ -4379,6 +4379,8 @@ impl Game<'_> {
                 problem: None,
                 dev: false,
                 native: None,
+                source_path: None,
+                is_wasm: false,
             }
         }));
         let refused: Vec<_> = (native.refused().iter())
@@ -4396,6 +4398,8 @@ impl Game<'_> {
                         .map(|why| format!("Not loaded: {why}")),
                     dev: false,
                     native: None,
+                    source_path: None,
+                    is_wasm: false,
                 }
             })
             .collect();

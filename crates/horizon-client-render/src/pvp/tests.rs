@@ -213,6 +213,8 @@ fn the_pvp_preset_turns_its_options_on_and_keeps_their_settings() {
         problem: None,
         dev: false,
         native: Some(NativePage::default()),
+        source_path: None,
+        is_wasm: false,
     };
     s.mods.installed = vec![installed("fps_overlay"), installed("zoom")];
     s.mods.disabled.insert("fps_overlay".into());

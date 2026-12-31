@@ -1816,8 +1816,12 @@ pub enum Event {
     BrowseMods,
     /// Install (or update) the registry's content mod with this id.
     InstallMod(String),
-    /// Remove an installed registry mod or resource pack with this id.
+    /// Uninstall an installed registry mod or resource pack with this id.
     UninstallMod(String),
+    /// Toggle an installed mod at `ModList::installed[.0]` on or off (Mods screen, Xbox UWP).
+    ToggleMod(usize),
+    /// Delete the user mod at `ModList::installed[.0]` (Mods screen, Xbox UWP).
+    DeleteMod(usize),
     /// Open a registry project's page on the website.
     OpenModPage(String),
     /// Accessibility's Help link: confirm and open
@@ -1914,6 +1918,8 @@ pub struct OptionsUi {
     pub mod_project: String,
     /// The line about mods that wait for a restart to switch, for Browse mods' message.
     pub mods_note: Option<String>,
+    /// Whether a mod toggle/deletion in this session requires restarting Horizon Xbox.
+    pub mods_restart_required: bool,
     /// The Mods screen (`Page::Mods`), made when the page opens.
     pub mods_screen: Option<crate::mods_screen::ModsScreen>,
     /// Horizon's `packBrowser` extra: the pack screen's Add button.
@@ -2048,6 +2054,7 @@ impl Default for OptionsUi {
             mod_browser: Default::default(),
             mod_project: String::new(),
             mods_note: None,
+            mods_restart_required: false,
             mods_screen: None,
             pack_browser: false,
             pack_infos: Vec::new(),
@@ -3549,6 +3556,8 @@ impl OptionsUi {
                     self.push(Page::NativeMod(i));
                     events.push(Event::NativeSettings(i));
                 }
+                Do::Toggle(i) => events.push(Event::ToggleMod(i)),
+                Do::Delete(i) => events.push(Event::DeleteMod(i)),
                 Do::Link(url) => events.push(Event::OpenLink(url)),
                 Do::Copy(text) => events.push(Event::CopyText(text)),
             }
@@ -4087,13 +4096,39 @@ impl OptionsUi {
     fn mods_page(&mut self, s: &Settings, size: (f32, f32)) -> &mut crate::mods_screen::ModsScreen {
         let (w, h) = (size.0 as i32, size.1 as i32);
         let in_world = self.in_world;
-        let screen = self
-            .mods_screen
-            .get_or_insert_with(|| crate::mods_screen::ModsScreen::new(w, h, in_world, &s.mods));
+        let restart_required = self.mods_restart_required;
+        let screen = self.mods_screen.get_or_insert_with(|| {
+            let mut screen = crate::mods_screen::ModsScreen::new(w, h, in_world, &s.mods);
+            screen.set_restart_required(restart_required);
+            screen
+        });
+        screen.set_restart_required(restart_required);
         if screen.width != w || screen.height != h {
             screen.resize(w, h);
         }
         screen
+    }
+    /// Rebuild an open Mods screen after toggling or deleting a mod, keeping selection and scroll.
+    pub fn rebuild_mods_screen(
+        &mut self,
+        mods: &crate::mod_list::ModList,
+        restart_required: bool,
+    ) {
+        if restart_required {
+            self.mods_restart_required = true;
+        }
+        let saved = self
+            .mods_screen
+            .as_ref()
+            .map(|s| (s.width, s.height, s.save_state()));
+        if let Some((w, h, mut state)) = saved {
+            state.restart_required |= self.mods_restart_required;
+            let mut screen = crate::mods_screen::ModsScreen::new(w, h, self.in_world, mods);
+            screen.restore_state(state);
+            self.mods_screen = Some(screen);
+        } else {
+            self.mods_screen = None;
+        }
     }
     /// The pack screen at this GUI size, made on first use.
     fn packs(&mut self, atlas: &HudAtlas, size: (f32, f32)) -> &mut crate::pack_screen::PackScreen {
@@ -5030,6 +5065,8 @@ mod tests {
             description: String::new(),
             problem: None,
             dev: false,
+            source_path: None,
+            is_wasm: false,
             native: Some(crate::mod_list::NativePage {
                 mappings: vec![crate::mod_list::KeyMapping {
                     id: "zoom".into(),
@@ -5715,6 +5752,8 @@ mod tests {
             description: String::new(),
             problem: None,
             dev: false,
+            source_path: None,
+            is_wasm: false,
             native: Some(crate::mod_list::NativePage {
                 settings: vec![crate::mod_list::NativeSetting {
                     key: "trails".into(),
@@ -5802,6 +5841,8 @@ mod tests {
             description: String::new(),
             problem: None,
             dev: false,
+            source_path: None,
+            is_wasm: false,
             native: Some(crate::mod_list::NativePage {
                 settings: vec![
                     setting("trails", None, V::Toggle(true)),
@@ -5940,6 +5981,8 @@ mod tests {
             description: String::new(),
             problem: None,
             dev: false,
+            source_path: None,
+            is_wasm: false,
             native: Some(crate::mod_list::NativePage {
                 settings: vec![
                     setting("trails", V::Toggle(true)),
@@ -5979,6 +6022,8 @@ mod tests {
             description: String::new(),
             problem: None,
             dev: false,
+            source_path: None,
+            is_wasm: false,
             native: Some(crate::mod_list::NativePage {
                 mappings: vec![crate::mod_list::KeyMapping {
                     id: "hold".into(),
@@ -6125,6 +6170,8 @@ mod tests {
             description: String::new(),
             problem: None,
             dev: false,
+            source_path: None,
+            is_wasm: false,
             native: Some(crate::mod_list::NativePage {
                 mappings: vec![KeyMapping {
                     id: "toggle".into(),
@@ -6197,6 +6244,8 @@ mod tests {
             description: String::new(),
             problem: None,
             dev: false,
+            source_path: None,
+            is_wasm: false,
             native: Some(crate::mod_list::NativePage {
                 settings: vec![
                     setting(
@@ -6324,6 +6373,8 @@ mod tests {
             description: String::new(),
             problem: None,
             dev: false,
+            source_path: None,
+            is_wasm: false,
             native: Some(crate::mod_list::NativePage {
                 settings: vec![
                     NativeSetting {
@@ -6432,6 +6483,8 @@ mod tests {
             description: String::new(),
             problem: None,
             dev: false,
+            source_path: None,
+            is_wasm: false,
             native: Some(crate::mod_list::NativePage {
                 settings: vec![
                     setting("trails", Some(TOGGLE), V::Toggle(true)),
@@ -6527,6 +6580,8 @@ mod tests {
             description: String::new(),
             problem: None,
             dev: false,
+            source_path: None,
+            is_wasm: false,
             native: None,
         });
         s.mods.info.insert(
@@ -6564,6 +6619,8 @@ mod tests {
             description: String::new(),
             problem: None,
             dev: false,
+            source_path: None,
+            is_wasm: false,
             native: Some(crate::mod_list::NativePage {
                 mappings: vec![crate::mod_list::KeyMapping {
                     id: "zoom".into(),
@@ -6650,6 +6707,8 @@ mod tests {
                 description: String::new(),
                 problem: None,
                 dev: false,
+                source_path: None,
+                is_wasm: false,
                 native: Some(NativePage {
                     mappings: vec![KeyMapping {
                         id: "zoom".into(),
@@ -6803,6 +6862,8 @@ mod tests {
             description: String::new(),
             problem: None,
             dev: false,
+            source_path: None,
+            is_wasm: false,
             native: Some(crate::mod_list::NativePage {
                 mappings: vec![crate::mod_list::KeyMapping {
                     id: "zoom".into(),
@@ -6857,6 +6918,8 @@ mod tests {
             description: String::new(),
             problem: None,
             dev: false,
+            source_path: None,
+            is_wasm: false,
             native: Some(crate::mod_list::NativePage {
                 mappings: vec![crate::mod_list::KeyMapping {
                     id: "zoom".into(),
@@ -7264,6 +7327,8 @@ mod tests {
             description: String::new(),
             problem: None,
             dev: false,
+            source_path: None,
+            is_wasm: false,
             native: Some(crate::mod_list::NativePage {
                 mappings: Vec::new(),
                 settings: vec![crate::mod_list::NativeSetting {
@@ -8689,6 +8754,8 @@ mod tests {
             description: String::new(),
             problem: None,
             dev: false,
+            source_path: None,
+            is_wasm: false,
             native: Some(crate::mod_list::NativePage {
                 mappings: vec![crate::mod_list::KeyMapping {
                     id: "zoom".into(),

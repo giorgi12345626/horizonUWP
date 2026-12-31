@@ -133,6 +133,9 @@ pub(super) struct ModsState {
     pub(super) datapack_registries: Option<Arc<mod_api::DatapackRegistrySet>>,
     /// `Game::mod_data_root`, asked for once: a mod may read settings many times a frame.
     pub(super) data_root: std::sync::OnceLock<PathBuf>,
+    /// Loaded code mods deleted from disk during this session: kept disabled in memory
+    /// without writing `mod.<id>:false` to `horizon-mods.txt`.
+    pub(super) deleted_code_ids: std::collections::BTreeSet<String>,
 }
 
 impl ModsState {
@@ -1839,6 +1842,8 @@ fn not_built(
                 problem: Some(mod_list::NOT_BUILT.to_owned()),
                 dev: false,
                 native: None,
+                source_path: None,
+                is_wasm: false,
             });
         }
     }
@@ -1949,6 +1954,8 @@ impl Game<'_> {
         self.settings.mods.installed = paths
             .iter()
             .map(|path| {
+                let is_dev = self.mods.dev.contains(path);
+                let source_path = (!is_dev).then(|| path.clone());
                 let file = path.file_name().unwrap_or_default().to_string_lossy();
                 let package;
                 let read = match self
@@ -1971,8 +1978,10 @@ impl Game<'_> {
                             title: file.into_owned(),
                             description: String::new(),
                             problem: Some(format!("Can't be read: {e}")),
-                            dev: false,
+                            dev: is_dev,
                             native: None,
+                            source_path,
+                            is_wasm: false,
                         };
                     }
                 };
@@ -1981,7 +1990,7 @@ impl Game<'_> {
                 live_switch_of(
                     path,
                     package,
-                    self.mods.dev.contains(path),
+                    is_dev,
                     &mut content_ids,
                     &mut live_ids,
                 );
@@ -1994,8 +2003,10 @@ impl Game<'_> {
                     title: format!("{} {}", m.name, m.version),
                     description: m.description.clone(),
                     problem: refused.map(|why| format!("Not loaded: {why}")),
-                    dev: self.mods.dev.contains(path),
+                    dev: is_dev,
                     native: None,
+                    source_path,
+                    is_wasm: m.wasm.is_some(),
                 }
             })
             .collect();
@@ -2138,7 +2149,8 @@ impl Game<'_> {
     }
     /// Apply the player's switches at the canonical native and wasm dispatch boundary.
     pub(super) fn sync_native_switches(&mut self) {
-        let disabled = self.settings.mods.effective_disabled(&self.mods.native);
+        let mut disabled = self.settings.mods.effective_disabled(&self.mods.native);
+        disabled.extend(self.mods.deleted_code_ids.iter().cloned());
         for owner in &disabled {
             self.dynamic_textures.release_owner(owner);
         }
@@ -3451,6 +3463,8 @@ mod tests {
                 problem: None,
                 dev: true,
                 native: None,
+                source_path: None,
+                is_wasm: false,
             })
             .collect();
         // The rows read in the player's language: English here.
@@ -3650,6 +3664,8 @@ mod tests {
                 problem: None,
                 dev: false,
                 native: None,
+                source_path: None,
+                is_wasm: false,
             })
             .collect();
         content.report_refusals(&mut rows);

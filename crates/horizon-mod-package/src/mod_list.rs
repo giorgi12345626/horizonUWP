@@ -6,7 +6,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub const FILE: &str = "horizon-mods.txt";
@@ -78,7 +78,7 @@ impl ModInfo {
 }
 
 /// One installed mod as the Mods page shows it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Installed {
     pub id: String,
     /// `Name 1.0` (the file name when the manifest is unreadable).
@@ -91,6 +91,11 @@ pub struct Installed {
     /// A native mod (`game/native_hooks.rs`): built into the game, on until
     /// the player turns it off, and its settings page.
     pub native: Option<NativePage>,
+    /// Path to the user `.hmod` file or unpacked mod folder inside `horizon-mods/`
+    /// (unset for built-in/native mods and `--dev-mod`).
+    pub source_path: Option<PathBuf>,
+    /// True when the mod carries a WebAssembly module (`mod.wasm`).
+    pub is_wasm: bool,
 }
 
 /// A native mod's settings page: its keys as Key Binds rows, then the settings it registered
@@ -654,6 +659,8 @@ mod tests {
                 problem: problem.map(str::to_owned),
                 dev: false,
                 native: None,
+                source_path: None,
+                is_wasm: false,
             });
         }
         list.info.insert(
@@ -727,6 +734,8 @@ mod tests {
             problem: None,
             dev: false,
             native: None,
+            source_path: None,
+            is_wasm: false,
         });
         list.toggle(0);
         assert!(list.enabled.contains("wasm_mod"));
@@ -747,6 +756,8 @@ mod tests {
             problem: None,
             dev,
             native: None,
+            source_path: None,
+            is_wasm: false,
         };
         let mut list = ModList {
             installed: vec![installed("a", false), installed("b", true)],

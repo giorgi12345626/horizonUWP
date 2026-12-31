@@ -712,6 +712,70 @@ impl Game<'_> {
                         self.ui.options.layout_changed();
                     }
                 }
+                Event::ToggleMod(i) => {
+                    if self.player.is_some() {
+                        continue;
+                    }
+                    let Some(row) = self.settings.mods.installed.get(i).cloned() else {
+                        continue;
+                    };
+                    if row.id.is_empty() || row.dev {
+                        continue;
+                    }
+                    self.settings.mods.toggle(i);
+                    self.settings.save(&Self::options_path());
+                    self.sync_native_switches();
+                    self.switch_mods();
+                    let needs_restart = row.is_wasm || self.ui.options.mods_note.is_some();
+                    self.ui
+                        .options
+                        .rebuild_mods_screen(&self.settings.mods, needs_restart);
+                }
+                Event::DeleteMod(i) => {
+                    if self.player.is_some() {
+                        continue;
+                    }
+                    let Some(row) = self.settings.mods.installed.get(i).cloned() else {
+                        continue;
+                    };
+                    let Some(source_path) = row.source_path.as_deref() else {
+                        continue;
+                    };
+                    let mod_id = (!row.id.is_empty()).then_some(row.id.as_str());
+                    if let Err(why) = horizon_client::mod_registry::remove_local_mod(
+                        &Self::game_dir(),
+                        source_path,
+                        mod_id,
+                    ) {
+                        log::warn!(
+                            "Horizon: couldn't delete mod {}: {why}",
+                            source_path.display()
+                        );
+                        continue;
+                    }
+                    let was_loaded_code =
+                        mod_id.is_some_and(|id| mod_api::__private::mod_index(id).is_some());
+                    if let Some(id) = mod_id {
+                        self.settings.mods.enabled.remove(id);
+                        self.settings.mods.disabled.remove(id);
+                        if was_loaded_code {
+                            self.mods.deleted_code_ids.insert(id.to_owned());
+                        }
+                        for listing in &mut self.ui.options.mod_browser.listings {
+                            if listing.id == id {
+                                listing.installed = None;
+                            }
+                        }
+                    }
+                    self.settings.save(&Self::options_path());
+                    self.mods.startup_packages = None;
+                    self.start_mods();
+                    self.switch_mods();
+                    let needs_restart = was_loaded_code || self.ui.options.mods_note.is_some();
+                    self.ui
+                        .options
+                        .rebuild_mods_screen(&self.settings.mods, needs_restart);
+                }
                 // The website, through ConfirmLinkScreen as other links.
                 Event::OpenModPage(url) => self.confirm_trusted_link(&url, Screen::Options),
                 Event::ListShaderPacks => {

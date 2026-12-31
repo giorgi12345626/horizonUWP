@@ -47,6 +47,8 @@ fn installed(id: &str, name: &str, native: Option<NativePage>) -> (Installed, Mo
             problem: None,
             dev: false,
             native,
+            source_path: None,
+            is_wasm: false,
         },
         ModInfo {
             name: name.into(),

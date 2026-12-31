@@ -1935,6 +1935,8 @@ mod native_pack_tests {
             problem: None,
             dev: false,
             native: Some(NativePage::default()),
+            source_path: None,
+            is_wasm: false,
         });
         let root =
             std::env::temp_dir().join(format!("horizon-frame-policy-{}", std::process::id()));
@@ -2032,6 +2034,8 @@ mod native_pack_tests {
             problem: None,
             dev: false,
             native: Some(NativePage::default()),
+            source_path: None,
+            is_wasm: false,
         });
         let mut asks = |path: &std::path::Path| {
             settings.horizon.shader_pack = path.to_string_lossy().into_owned();
@@ -2127,6 +2131,8 @@ mod native_pack_tests {
             problem: None,
             dev: false,
             native: Some(NativePage::default()),
+            source_path: None,
+            is_wasm: false,
         });
         let owned = "native-horizon_better_visuals";
         assert_eq!(active_pack(owned, &mods), owned);

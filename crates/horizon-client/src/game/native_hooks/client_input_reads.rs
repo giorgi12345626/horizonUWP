@@ -261,6 +261,8 @@ mod keygrid_host_tests {
                 }],
                 settings: Vec::new(),
             }),
+            source_path: None,
+            is_wasm: false,
         });
         assert!(!apply_keybind_change(
             &mut settings,

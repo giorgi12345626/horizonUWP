@@ -519,6 +519,116 @@ pub fn uninstall(home: &Path, id: &str) -> Result<Removed, String> {
     })
 }
 
+/// Normalize a path lexically without `fs::canonicalize` (which fails with
+/// `Access is denied (os error 5)` inside Xbox UWP AppContainer).
+fn normalize_lexical(path: &Path) -> Result<PathBuf, String> {
+    let abs = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        let s = out.to_string_lossy();
+        let clean = if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{stripped}")
+        } else {
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+        };
+        Ok(PathBuf::from(clean))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(out)
+    }
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Removes a user `.hmod` file or unpacked mod folder directly inside
+/// `<home>/horizon-mods/`, and cleans any matching entry from `mod-browser.json`.
+/// Uses plain `std::fs` and `std::path::absolute` (no `fs::canonicalize` or `cap_std`).
+pub fn remove_local_mod(
+    home: &Path,
+    source_path: &Path,
+    mod_id: Option<&str>,
+) -> Result<(), String> {
+    let mods_dir = normalize_lexical(&home.join(crate::mod_list::DIR))?;
+    let target = normalize_lexical(source_path)?;
+    let Some(parent) = target.parent() else {
+        return Err(format!("refusing to delete {}: invalid path", target.display()));
+    };
+    if !same_dir(parent, &mods_dir) {
+        return Err(format!(
+            "refusing to delete {} outside {}",
+            target.display(),
+            mods_dir.display()
+        ));
+    }
+    let Some(file_name_os) = target.file_name() else {
+        return Err(format!("refusing to delete {}: invalid name", target.display()));
+    };
+    let file_name = file_name_os.to_string_lossy();
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.eq_ignore_ascii_case(horizon_mod_package::manifest::STORAGE_DIR)
+    {
+        return Err(format!("refusing to delete protected entry {file_name}"));
+    }
+
+    let _lock = horizon_mod_package::install_lock::lock_home(home)
+        .map_err(|e| format!("cannot lock mod browser in {}: {e}", home.display()))?;
+
+    match fs::symlink_metadata(&target) {
+        Ok(meta) if meta.is_dir() => match fs::remove_dir_all(&target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", target.display())),
+        },
+        Ok(_) => match fs::remove_file(&target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", target.display())),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", target.display())),
+    }
+
+    if let Ok(mut list) = Installed::load(home) {
+        let rel_file = format!("{}/{file_name}", crate::mod_list::DIR);
+        let before = list.entries.len();
+        let id = mod_id.filter(|id| !id.is_empty());
+        list.entries.retain(|e| {
+            let same_id = id.is_some_and(|id| e["source"] == "horizon" && e["project"] == id);
+            let same_file = e["file"]
+                .as_str()
+                .is_some_and(|f| f.replace('\\', "/").eq_ignore_ascii_case(&rel_file));
+            !(same_id || same_file)
+        });
+        if list.entries.len() != before {
+            list.save(home)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_abi = "uwp")]
 fn pick_dependency_version<'a>(
     index: &'a Index,

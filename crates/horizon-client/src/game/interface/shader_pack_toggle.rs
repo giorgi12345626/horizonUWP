@@ -251,6 +251,8 @@ mod toggle_tests {
             problem: None,
             dev: false,
             native: Some(NativePage::default()),
+            source_path: None,
+            is_wasm: false,
         });
         s.mods.disabled.insert("visuals_mod".into());
         s.extras.last_shader_pack = "horizon:visuals".into();

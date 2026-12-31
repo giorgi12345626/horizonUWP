@@ -57,6 +57,8 @@ pub(super) struct StartupMenu {
     pub reload_packs: bool,
     /// Browse mods' worker (`mod_browser`).
     mod_jobs: super::mod_browser::Jobs,
+    /// Loaded code mods deleted while the startup menu was open (retired in memory on handoff).
+    deleted_code_mods: std::collections::BTreeSet<String>,
     perf: horizon_client::telemetry::Session,
 }
 
@@ -195,6 +197,12 @@ impl StartupMenu {
         game.pending_entry = self.pending.take();
         game.perf = std::mem::take(&mut self.perf);
         game.mod_jobs = std::mem::take(&mut self.mod_jobs);
+        let deleted = std::mem::take(&mut self.deleted_code_mods);
+        if !deleted.is_empty() {
+            game.mods.deleted_code_ids.extend(deleted);
+            game.sync_native_switches();
+        }
+        game.ui.options.mods_restart_required |= self.options.mods_restart_required;
         game.cursor = self.cursor;
         game.modifiers = self.modifiers;
         game.physical_keys = std::mem::take(&mut self.physical_keys);
@@ -852,6 +860,68 @@ impl Loading {
                 Event::UninstallMod(id) => {
                     let ui = &mut self.menu.options.mod_browser;
                     self.menu.mod_jobs.uninstall(ui, Game::game_dir(), id);
+                }
+                Event::ToggleMod(i) => {
+                    let Some(row) = self.settings.mods.installed.get(i).cloned() else {
+                        continue;
+                    };
+                    if row.id.is_empty() || row.dev {
+                        continue;
+                    }
+                    self.settings.mods.toggle(i);
+                    if mod_api::__private::mod_index(&row.id).is_some() {
+                        if self.settings.mods.enabled.contains(&row.id) {
+                            self.settings.mods.disabled.remove(&row.id);
+                            mod_api::__private::set_mod_enabled(&row.id, true);
+                        } else {
+                            self.settings.mods.disabled.insert(row.id.clone());
+                            mod_api::__private::set_mod_enabled(&row.id, false);
+                        }
+                    }
+                    self.save_menu_settings();
+                    self.menu
+                        .options
+                        .rebuild_mods_screen(&self.settings.mods, row.is_wasm);
+                }
+                Event::DeleteMod(i) => {
+                    let Some(row) = self.settings.mods.installed.get(i).cloned() else {
+                        continue;
+                    };
+                    let Some(source_path) = row.source_path.as_deref() else {
+                        continue;
+                    };
+                    let mod_id = (!row.id.is_empty()).then_some(row.id.as_str());
+                    if let Err(why) = horizon_client::mod_registry::remove_local_mod(
+                        &Game::game_dir(),
+                        source_path,
+                        mod_id,
+                    ) {
+                        log::warn!(
+                            "Horizon: couldn't delete mod {}: {why}",
+                            source_path.display()
+                        );
+                        continue;
+                    }
+                    let was_loaded_code =
+                        mod_id.is_some_and(|id| mod_api::__private::mod_index(id).is_some());
+                    if let Some(id) = mod_id {
+                        self.settings.mods.enabled.remove(id);
+                        self.settings.mods.disabled.remove(id);
+                        if was_loaded_code {
+                            mod_api::__private::set_mod_enabled(id, false);
+                            self.menu.deleted_code_mods.insert(id.to_owned());
+                        }
+                        for listing in &mut self.menu.options.mod_browser.listings {
+                            if listing.id == id {
+                                listing.installed = None;
+                            }
+                        }
+                    }
+                    self.save_menu_settings();
+                    list_menu_mods(&mut self.settings.mods);
+                    self.menu
+                        .options
+                        .rebuild_mods_screen(&self.settings.mods, was_loaded_code);
                 }
                 Event::OpenModPage(url) => packs::open_uri(&url),
                 // The startup menu has no screen stack for ConfirmLinkScreen; the link opens
@@ -1746,8 +1816,22 @@ pub(super) fn list_menu_mods(mods: &mut horizon_client::mod_list::ModList) {
     mods.installed.clear();
     mods.info.clear();
     for path in horizon_mod_package::find(&Game::game_dir().join(DIR)) {
-        let Ok(package) = horizon_mod_package::Package::read(&path) else {
-            continue;
+        let package = match horizon_mod_package::Package::read(&path) {
+            Ok(package) => package,
+            Err(e) => {
+                let file = path.file_name().unwrap_or_default().to_string_lossy();
+                mods.installed.push(Installed {
+                    id: String::new(),
+                    title: file.into_owned(),
+                    description: String::new(),
+                    problem: Some(format!("Can't be read: {e}")),
+                    dev: false,
+                    native: None,
+                    source_path: Some(path),
+                    is_wasm: false,
+                });
+                continue;
+            }
         };
         let m = &package.manifest;
         mods.info
@@ -1759,6 +1843,8 @@ pub(super) fn list_menu_mods(mods: &mut horizon_client::mod_list::ModList) {
             problem: None,
             dev: false,
             native: None,
+            source_path: Some(path),
+            is_wasm: m.wasm.is_some(),
         });
     }
 }

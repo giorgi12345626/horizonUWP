@@ -10,6 +10,14 @@ use crate::{
     AllocationSizes,
 };
 
+/// On Xbox UWP (unified 5 GiB memory with Tier-2 `HeapCategory::All` heaps), suballocating
+/// multi-megabyte render targets and GPU-only storage buffers inside shared 16 MiB
+/// `gpu-allocator` blocks prevents empty heaps from returning to the OS whenever a small
+/// long-lived buffer shares the same heap. Route resources at or above this threshold to
+/// `CreateCommittedResource` so `ID3D12Resource::Release()` returns backing memory directly.
+#[cfg(target_abi = "uwp")]
+const UWP_COMMITTED_THRESHOLD_BYTES: u64 = 4 << 20;
+
 #[derive(Debug)]
 pub(crate) enum AllocationType {
     Buffer,
@@ -183,10 +191,17 @@ impl<'a> DeviceAllocationContext<'a> {
         let allocation_info =
             self.error_if_would_oom_on_resource_allocation(&raw_desc, location)?;
 
-        let (resource, allocation) = if self.shared.private_caps.suballocation_supported {
-            self.create_placed_buffer(desc, raw_desc, allocation_info, location)?
+        #[cfg(target_abi = "uwp")]
+        let use_committed = !self.shared.private_caps.suballocation_supported
+            || (location == MemoryLocation::GpuOnly
+                && allocation_info.SizeInBytes >= UWP_COMMITTED_THRESHOLD_BYTES);
+        #[cfg(not(target_abi = "uwp"))]
+        let use_committed = !self.shared.private_caps.suballocation_supported;
+
+        let (resource, allocation) = if use_committed {
+            self.create_committed_buffer(raw_desc, location, allocation_info.SizeInBytes)?
         } else {
-            self.create_committed_buffer(raw_desc, location)?
+            self.create_placed_buffer(desc, raw_desc, allocation_info, location)?
         };
 
         if let Some(label) = desc.label {
@@ -207,10 +222,16 @@ impl<'a> DeviceAllocationContext<'a> {
         let allocation_info =
             self.error_if_would_oom_on_resource_allocation(&raw_desc, location)?;
 
-        let (resource, allocation) = if self.shared.private_caps.suballocation_supported {
-            self.create_placed_texture(desc, raw_desc, allocation_info, location)?
+        #[cfg(target_abi = "uwp")]
+        let use_committed = !self.shared.private_caps.suballocation_supported
+            || allocation_info.SizeInBytes >= UWP_COMMITTED_THRESHOLD_BYTES;
+        #[cfg(not(target_abi = "uwp"))]
+        let use_committed = !self.shared.private_caps.suballocation_supported;
+
+        let (resource, allocation) = if use_committed {
+            self.create_committed_texture(raw_desc, allocation_info.SizeInBytes)?
         } else {
-            self.create_committed_texture(desc, raw_desc)?
+            self.create_placed_texture(desc, raw_desc, allocation_info, location)?
         };
 
         if let Some(label) = desc.label {
@@ -406,6 +427,7 @@ impl<'a> DeviceAllocationContext<'a> {
         &self,
         raw_desc: Direct3D12::D3D12_RESOURCE_DESC,
         location: MemoryLocation,
+        size: u64,
     ) -> Result<(Direct3D12::ID3D12Resource, Allocation), crate::DeviceError> {
         let is_uma = matches!(
             self.shared.private_caps.memory_architecture,
@@ -448,15 +470,15 @@ impl<'a> DeviceAllocationContext<'a> {
         .into_device_result("Committed buffer creation")?;
 
         let resource = resource.ok_or(crate::DeviceError::Unexpected)?;
-        let wrapped_allocation = Allocation::none(AllocationType::Buffer, raw_desc.Width);
+        let wrapped_allocation = Allocation::none(AllocationType::Buffer, size);
 
         Ok((resource, wrapped_allocation))
     }
 
     fn create_committed_texture(
         &self,
-        desc: &crate::TextureDescriptor,
         raw_desc: Direct3D12::D3D12_RESOURCE_DESC,
+        size: u64,
     ) -> Result<(Direct3D12::ID3D12Resource, Allocation), crate::DeviceError> {
         let heap_properties = Direct3D12::D3D12_HEAP_PROPERTIES {
             Type: Direct3D12::D3D12_HEAP_TYPE_CUSTOM,
@@ -488,10 +510,7 @@ impl<'a> DeviceAllocationContext<'a> {
         .into_device_result("Committed texture creation")?;
 
         let resource = resource.ok_or(crate::DeviceError::Unexpected)?;
-        let wrapped_allocation = Allocation::none(
-            AllocationType::Texture,
-            desc.format.theoretical_memory_footprint(desc.size),
-        );
+        let wrapped_allocation = Allocation::none(AllocationType::Texture, size);
 
         Ok((resource, wrapped_allocation))
     }

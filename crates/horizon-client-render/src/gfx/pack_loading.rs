@@ -122,7 +122,15 @@ impl Renderer {
     /// The attribute stream replaces the source records and its resolved ids belong to
     /// one pack. Rebuild on entry, replacement and exit, before any more tile uploads.
     fn replace_pack_post(&mut self, post: Option<(i32, Option<pack_post::PackPost>)>) {
-        self.pack_post = post;
+        let old = std::mem::replace(&mut self.pack_post, post);
+        let had_post = old.as_ref().is_some_and(|(_, p)| p.is_some());
+        drop(old);
+        #[cfg(target_abi = "uwp")]
+        if had_post {
+            let _ = gpu_wait::wait(&self.device, None, None);
+        }
+        #[cfg(not(target_abi = "uwp"))]
+        let _ = had_post;
         self.pack_loads = self.pack_loads.wrapping_add(1);
         let attributes = self
             .pack_post
@@ -520,8 +528,8 @@ impl Renderer {
     }
     /// Drops the running shader pack, of either kind.
     pub fn drop_shader_packs(&mut self) {
-        self.unload_shader_pack();
         self.pack_atlases.release();
+        self.unload_shader_pack();
     }
     /// Moves any active classic pack build into `retired_pack_builds`, cancelling it without
     /// detaching its thread.
@@ -554,7 +562,15 @@ impl Renderer {
     pub(super) fn unload_classic_shader_pack(&mut self) {
         self.world_held = false;
         self.retire_pack_loading();
-        self.pack_post = None;
+        let old = self.pack_post.take();
+        let had_post = old.as_ref().is_some_and(|(_, p)| p.is_some());
+        drop(old);
+        #[cfg(target_abi = "uwp")]
+        if had_post {
+            let _ = gpu_wait::wait(&self.device, None, None);
+        }
+        #[cfg(not(target_abi = "uwp"))]
+        let _ = had_post;
         self.pack_loads = self.pack_loads.wrapping_add(1);
         self.separate_ao = false;
     }

@@ -68,6 +68,18 @@ pub(crate) fn current_scale() -> f64 {
     }
 }
 
+/// Lock-free, thread-safe cached DPI scale safe for non-UI WinRT callbacks
+/// (never touches `DisplayInformation::GetForCurrentView()`).
+#[inline]
+pub(crate) fn cached_scale_or_one() -> f64 {
+    let bits = CACHED_SCALE_BITS.load(Ordering::Relaxed);
+    if bits != 0 {
+        f64::from_bits(bits)
+    } else {
+        1.0
+    }
+}
+
 pub(crate) fn current_bounds() -> Option<(u32, u32)> {
     let win = CoreWindow::GetForCurrentThread().ok()?;
     let b = win.Bounds().ok()?;
@@ -353,7 +365,7 @@ impl Window {
 
     #[inline]
     pub fn set_cursor_visible(&self, visible: bool) {
-        self.cursor_visible.store(visible, Ordering::Relaxed);
+        let was_visible = self.cursor_visible.swap(visible, Ordering::Relaxed);
         if visible {
             let kind = self
                 .cursor_type
@@ -362,6 +374,18 @@ impl Window {
                 .unwrap_or(CoreCursorType::Arrow);
             if let Ok(cursor) = CoreCursor::CreateCursor(kind, 0) {
                 let _ = self.core_window.SetPointerCursor(&cursor);
+            }
+            if !was_visible {
+                if let Some((px, py)) = self.last_cursor_phys.lock().ok().and_then(|g| *g) {
+                    if let Ok(bounds) = self.core_window.Bounds() {
+                        let scale = current_scale();
+                        let pt = Point {
+                            X: bounds.X + (px / scale) as f32,
+                            Y: bounds.Y + (py / scale) as f32,
+                        };
+                        let _ = self.core_window.SetPointerPosition(pt);
+                    }
+                }
             }
         } else {
             let _ = self.core_window.SetPointerCursor(None);

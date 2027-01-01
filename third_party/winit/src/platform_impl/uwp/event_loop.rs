@@ -518,6 +518,7 @@ impl IFrameworkView_Impl for WinitView_Impl {
             focused,
             visible,
             closed,
+            cursor_visible,
             cursor_grabbed,
             last_cursor_phys,
             window_size,
@@ -530,6 +531,7 @@ impl IFrameworkView_Impl for WinitView_Impl {
                 state.active_el.p.focused.clone(),
                 state.active_el.p.visible.clone(),
                 state.active_el.p.closed.clone(),
+                state.active_el.p.cursor_visible.clone(),
                 state.active_el.p.cursor_grabbed.clone(),
                 state.active_el.p.last_cursor_phys.clone(),
                 state.active_el.p.window_size.clone(),
@@ -758,6 +760,7 @@ impl IFrameworkView_Impl for WinitView_Impl {
         }
         {
             let pending = pending.clone();
+            let cursor_visible = cursor_visible.clone();
             let cursor_grabbed = cursor_grabbed.clone();
             let last_cursor_phys = last_cursor_phys.clone();
             let pressed_buttons = pressed_buttons.clone();
@@ -780,10 +783,13 @@ impl IFrameworkView_Impl for WinitView_Impl {
                                     sync_mouse_buttons(&mut q, &pressed_buttons, &props);
                                 }
                             }
-                            // While the pointer is grabbed for 3D look, camera input comes strictly
-                            // from MouseDevice::MouseMoved (DeviceEvent::MouseMotion); ignore
-                            // CoreWindow PointerMoved echoes (including SetPointerPosition warps).
-                            if cursor_grabbed.load(Ordering::Relaxed) {
+                            // While the pointer is grabbed for 3D look or hidden
+                            // (`SetPointerCursor(None)` relative mode), motion comes strictly
+                            // from MouseDevice::MouseMoved; ignore stale CoreWindow
+                            // PointerMoved echoes (including warps and chorded drags).
+                            if cursor_grabbed.load(Ordering::Relaxed)
+                                || !cursor_visible.load(Ordering::Relaxed)
+                            {
                                 return Ok(());
                             }
                             if let Ok(pos) = pt.Position() {
@@ -826,6 +832,7 @@ impl IFrameworkView_Impl for WinitView_Impl {
         }
         {
             let pending = pending.clone();
+            let cursor_visible = cursor_visible.clone();
             let cursor_grabbed = cursor_grabbed.clone();
             let last_cursor_phys = last_cursor_phys.clone();
             let pressed_buttons = pressed_buttons.clone();
@@ -869,7 +876,9 @@ impl IFrameworkView_Impl for WinitView_Impl {
                         );
                     }
                     if let Ok(mut q) = pending.lock() {
-                        if !cursor_grabbed.load(Ordering::Relaxed) {
+                        if cursor_visible.load(Ordering::Relaxed)
+                            && !cursor_grabbed.load(Ordering::Relaxed)
+                        {
                             if let Some(pos) = pos {
                                 let scale = super::window::current_scale();
                                 let phys_x = pos.X as f64 * scale;
@@ -1134,14 +1143,29 @@ impl IFrameworkView_Impl for WinitView_Impl {
     }
 
     fn Run(&self) -> WinResult<()> {
-        let (win, closed, redraw, pending) = {
+        let (
+            win,
+            focused,
+            closed,
+            redraw,
+            cursor_visible,
+            cursor_grabbed,
+            last_cursor_phys,
+            window_size,
+            pending,
+        ) = {
             let guard = self.state.borrow();
             let state = guard.as_ref().expect("winit UWP RunState missing in Run");
             let win = state.active_el.p.core_window.borrow().clone();
             (
                 win,
+                state.active_el.p.focused.clone(),
                 state.active_el.p.closed.clone(),
                 state.active_el.p.redraw_requested.clone(),
+                state.active_el.p.cursor_visible.clone(),
+                state.active_el.p.cursor_grabbed.clone(),
+                state.active_el.p.last_cursor_phys.clone(),
+                state.active_el.p.window_size.clone(),
                 state.active_el.p.pending_events.clone(),
             )
         };
@@ -1166,6 +1190,11 @@ impl IFrameworkView_Impl for WinitView_Impl {
         match MouseDevice::GetForCurrentView() {
             Ok(mouse) => {
                 let pending_mouse = pending.clone();
+                let focused_mouse = focused.clone();
+                let cursor_visible_mouse = cursor_visible.clone();
+                let cursor_grabbed_mouse = cursor_grabbed.clone();
+                let last_cursor_mouse = last_cursor_phys.clone();
+                let window_size_mouse = window_size.clone();
                 let sub_res = mouse.MouseMoved(&TypedEventHandler::<MouseDevice, MouseEventArgs>::new(
                     move |_, args| {
                         if let Some(a) = args.as_ref() {
@@ -1180,7 +1209,43 @@ impl IFrameworkView_Impl for WinitView_Impl {
                                             delta.Y
                                         );
                                     }
-                                    if let Ok(mut q) = pending_mouse.lock() {
+                                    if focused_mouse.load(Ordering::Relaxed)
+                                        && !cursor_grabbed_mouse.load(Ordering::Relaxed)
+                                        && !cursor_visible_mouse.load(Ordering::Relaxed)
+                                    {
+                                        let (w, h) = window_size_mouse
+                                            .lock()
+                                            .map(|g| *g)
+                                            .unwrap_or((0, 0));
+                                        if w > 0 && h > 0 {
+                                            let scale = super::window::cached_scale_or_one();
+                                            let max_x = (w - 1) as f64;
+                                            let max_y = (h - 1) as f64;
+                                            let (nx, ny) =
+                                                if let Ok(mut last) = last_cursor_mouse.lock() {
+                                                    let (cx, cy) = last.unwrap_or((
+                                                        w as f64 / 2.0,
+                                                        h as f64 / 2.0,
+                                                    ));
+                                                    let nx = (cx + delta.X as f64 * scale)
+                                                        .clamp(0.0, max_x);
+                                                    let ny = (cy + delta.Y as f64 * scale)
+                                                        .clamp(0.0, max_y);
+                                                    *last = Some((nx, ny));
+                                                    (nx, ny)
+                                                } else {
+                                                    return Ok(());
+                                                };
+                                            if let Ok(mut q) = pending_mouse.lock() {
+                                                q.push_back(PendingEvent::Window(
+                                                    WindowEvent::CursorMoved {
+                                                        device_id: crate::event::DeviceId(DeviceId),
+                                                        position: PhysicalPosition::new(nx, ny),
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                    } else if let Ok(mut q) = pending_mouse.lock() {
                                         q.push_back(PendingEvent::Device(
                                             DeviceEvent::MouseMotion {
                                                 delta: (delta.X as f64, delta.Y as f64),

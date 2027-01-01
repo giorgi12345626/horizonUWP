@@ -238,7 +238,8 @@ static TABLE: LazyLock<Vec<Def>> = LazyLock::new(|| {
         pb("skipMultiplayerWarning", false),
         b("hideMatchedNames", true),
         pb("joinedFirstServer", false),
-        pb("syncChunkWrites", false),
+        // `Options`: on only where `Util.getPlatform()` is Windows.
+        pb("syncChunkWrites", cfg!(windows)),
         b("showAutosaveIndicator", true),
         b("allowServerListing", true),
         b("inGameNotification", false),
@@ -303,7 +304,7 @@ fn double_range(v: f64, lo: f64, hi: f64) -> Option<f64> {
     // Double.compareTo: -0.0 sorts below 0.0 and NaN above everything.
     (v.total_cmp(&lo).is_ge() && v.total_cmp(&hi).is_le() && !v.is_nan()).then_some(v)
 }
-fn log_mouse(value: i32) -> f64 {
+pub(crate) fn log_mouse(value: i32) -> f64 {
     horizon_core::jmath::pow(10.0, f64::from(value) / 100.0)
 }
 fn unit_alt(json: &Json) -> Option<f64> {

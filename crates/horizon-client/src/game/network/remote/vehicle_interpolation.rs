@@ -46,6 +46,15 @@ impl Remote {
         }
     }
 
+    /// [`Self::forget_interpolation`] for every entity `keep` rejects, in one pass.
+    pub(in crate::game) fn retain_interpolation(&mut self, keep: impl Fn(i32) -> bool) {
+        self.stepped.retain(|&id, _| keep(id));
+        self.lerps.retain(|&id, _| keep(id));
+        if self.vehicle_step.is_some_and(|(vehicle, _)| !keep(vehicle)) {
+            self.vehicle_step = None;
+        }
+    }
+
     /// `Entity.getClientPositionAndRotation`: use the active handler's target.
     fn vehicle_heading(&self, id: i32, at: PosRot) -> PosRot {
         if let Some(h) = self.stepped.get(&id) {
@@ -119,10 +128,9 @@ impl Game<'_> {
         let r = self.remote.as_mut().unwrap();
         let from = r.vehicle_heading(p.id, at);
         let to = absolute(from, p);
-        let ticking = self.world.chunks.contains_key(&(
-            (at.position[0].floor() as i32) >> 4,
-            (at.position[2].floor() as i32) >> 4,
-        ));
+        let ticking = self
+            .world
+            .loaded(at.position[0].floor() as i32, at.position[2].floor() as i32);
         let interpolate = (ticking || p.relatives & (X | Y | Z) != 0)
             && point(from).distance_squared(point(to)) <= 4096.0;
         // Entity.getKnownMovement on a controlled vehicle follows its player.
@@ -164,9 +172,11 @@ impl Game<'_> {
             m.velocity = motion;
             m.on_ground = p.on_ground;
             if interpolate {
+                let pace = interpolation_pace(r.session.server_version());
                 let h = r.stepped.entry(p.id).or_insert_with(|| {
-                    SteppedInterpolation::new(
+                    SteppedInterpolation::paced(
                         horizon_client::lan::tracking::settings(&m.kind.id).1 as i32,
+                        pace,
                     )
                 });
                 match h.interpolate_to(

@@ -207,8 +207,6 @@ impl<T: 'static> Group<T> {
         Self::link_cached_with(store, members, None, |_| {}, host)
     }
 
-    /// `compiled` runs once every member is compiled, before any import is resolved or any
-    /// guest code runs.
     pub(crate) fn link_cached_with(
         store: Store<T>,
         members: &[Member<'_>],
@@ -216,39 +214,22 @@ impl<T: 'static> Group<T> {
         compiled: impl FnOnce(&mut Store<T>),
         host: impl FnMut(&mut Store<T>, &str, &str) -> Option<Extern>,
     ) -> Result<Self, LinkError> {
-        Self::link_cached_with_std(store, members, cache, None, compiled, host)
+        let layouts = Layout::read_together(store.engine(), members, cache)
+            .into_iter()
+            .collect::<Result<_, _>>()?;
+        Self::link_read_with(store, members, layouts, compiled, host)
     }
 
-    /// Like [`Self::link_cached_with`], reusing one compiled [`Layout`] (and its [`Module`]) for
-    /// `"libstd.so"` across all dependency groups loaded in the same pass.
-    pub(crate) fn link_cached_with_std(
+    /// Links `members`, whose `parsed` layouts are in the same order. `compiled` runs before any
+    /// import is resolved or any guest code runs.
+    pub(crate) fn link_read_with(
         mut store: Store<T>,
         members: &[Member<'_>],
-        cache: Option<&crate::module_cache::ModuleCache>,
-        mut prepared_std: Option<&mut Option<Layout>>,
+        mut parsed: Vec<Layout>,
         compiled: impl FnOnce(&mut Store<T>),
         mut host: impl FnMut(&mut Store<T>, &str, &str) -> Option<Extern>,
     ) -> Result<Self, LinkError> {
         let _timer = crate::load_times::timer(crate::load_times::Phase::Group);
-        let engine = store.engine();
-        let mut parsed = Vec::with_capacity(members.len());
-        for member in members {
-            let layout = if member.name == "libstd.so"
-                && let Some(slot) = prepared_std.as_deref_mut()
-            {
-                match slot {
-                    Some(cached) => cached.clone(),
-                    None => {
-                        let read = Layout::read(engine, member, cache)?;
-                        *slot = Some(read.clone());
-                        read
-                    }
-                }
-            } else {
-                Layout::read(engine, member, cache)?
-            };
-            parsed.push(layout);
-        }
         compiled(&mut store);
         let mut next = STACK;
         let mut table_next = 1u64;
@@ -629,12 +610,28 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
+    /// Reads `members` in their order, several at a time with a cache. Without one each is
+    /// compiled, which already uses every core, so they take turns.
+    pub(crate) fn read_together(
+        engine: &Engine,
+        members: &[Member<'_>],
+        cache: Option<&crate::module_cache::ModuleCache>,
+    ) -> Vec<Result<Self, LinkError>> {
+        let _timer = crate::load_times::timer(crate::load_times::Phase::Modules);
+        let read = |member: &Member<'_>| Self::read(engine, member, cache);
+        // On Xbox UWP, read serially on the caller's large guest stack to avoid parallel Pulley64
+        // compilation RAM spikes and 2 MiB default worker thread stack limits.
+        if cache.is_none() || cfg!(target_abi = "uwp") {
+            return members.iter().map(read).collect();
+        }
+        horizon_mod_package::manifest::run_together(members, read)
+    }
+
     fn read(
         engine: &Engine,
         member: &Member<'_>,
         cache: Option<&crate::module_cache::ModuleCache>,
     ) -> Result<Self, LinkError> {
-        let _timer = crate::load_times::timer(crate::load_times::Phase::Modules);
         let malformed = |why: String| LinkError::Malformed {
             member: member.name.to_owned(),
             why,

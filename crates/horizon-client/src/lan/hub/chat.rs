@@ -3,10 +3,12 @@
 //! messages checked link by link, the acknowledged window, and messages
 //! relayed with each connection's numbering and signature cache.
 use super::{HostEvent, Hub, string};
+use crate::lan::{NetEvent, guest::InboxItem};
+use crate::net::ingress::ReceiveLease;
 use crate::text::Text;
 use horizon_core::nbt::{JavaString, Tag};
 use horizon_protocol::{
-    packets::play::{self, Clientbound as C},
+    packets::play::{self, Clientbound as C, Serverbound as S},
     secure_chat::{self, Body, Chain, ChatSession, DecodeError, ProfileKey, Signature, Unpacked},
     text::{literal, translatable},
 };
@@ -323,6 +325,62 @@ impl Hub {
             // The list of every hub: the players of other regions read the key too.
             self.broadcast_tab(&C::PlayerInfoUpdate(update));
         }
+    }
+
+    /// Whether the services' keys are still being fetched.
+    fn chat_keys_pending(&self) -> bool {
+        let secure = self.lan.shared.config.secure_chat.as_deref();
+        secure.is_some_and(|secure| !secure.ready())
+    }
+
+    /// Keeps back a chat session that nothing can check yet, so that the server ticks on while the
+    /// services answer, and what is handled on the player's `chatMessageChain` after it. The same
+    /// goes for what follows a signed command: the game takes its arguments through the chain once
+    /// it runs `events`, so later chat waits for the next tick. An unsigned command takes no part in
+    /// the chain, but waits behind them for its turn. The packet is returned when it need not wait.
+    /// Its credit waits with it.
+    pub(super) fn hold_chat(
+        &mut self,
+        i: usize,
+        packet: S,
+        credit: Option<ReceiveLease<NetEvent>>,
+        events: &[HostEvent],
+    ) -> Option<(S, Option<ReceiveLease<NetEvent>>)> {
+        let guest = &self.guests[i];
+        let command_ahead = || {
+            events.iter().any(|event| {
+                matches!(event, HostEvent::Packet(conn, packet)
+                    if *conn == guest.conn && matches!(**packet, S::ChatCommandSigned(_)))
+            })
+        };
+        let waits = match &packet {
+            S::ChatSessionUpdate(_) => {
+                !guest.chat_waits.is_empty() || self.chat_keys_pending() || command_ahead()
+            }
+            S::Chat(_) | S::ChatAck(_) => !guest.chat_waits.is_empty() || command_ahead(),
+            S::ChatCommand(_) | S::ChatCommandSigned(_) => !guest.chat_waits.is_empty(),
+            _ => false,
+        };
+        if !waits {
+            return Some((packet, credit));
+        }
+        self.guests.update(i, |g| {
+            g.chat_waits.push_back(InboxItem::Kept(packet, credit));
+        });
+        None
+    }
+
+    /// Puts what [`Self::hold_chat`] kept back ahead of the player's other packets, at the start
+    /// of their turn, once the keys are here (or the services could not be reached).
+    pub(super) fn release_chat(&mut self, i: usize) {
+        if self.guests[i].chat_waits.is_empty() || self.chat_keys_pending() {
+            return;
+        }
+        self.guests.update(i, |g| {
+            let mut inbox = std::mem::take(&mut g.chat_waits);
+            inbox.append(&mut g.inbox);
+            g.inbox = inbox;
+        });
     }
 
     /// handleChatSessionUpdate: a new profile key, validated against the
@@ -763,8 +821,9 @@ impl Hub {
         message: Option<ChatMessage>,
         text: &Text,
         parts: bool,
+        hidden: &[u128],
     ) {
-        self.whisper_inner(i, targets, message, text, parts, None);
+        self.whisper_inner(i, targets, message, text, parts, None, hidden);
     }
 
     /// A guest's command whisper whose own lines are captured with its command
@@ -777,8 +836,17 @@ impl Hub {
         text: &Text,
         parts: bool,
         captured_conn: u32,
+        hidden: &[u128],
     ) {
-        self.whisper_inner(i, targets, message, text, parts, Some(captured_conn));
+        self.whisper_inner(
+            i,
+            targets,
+            message,
+            text,
+            parts,
+            Some(captured_conn),
+            hidden,
+        );
     }
 
     fn whisper_inner(
@@ -789,6 +857,7 @@ impl Hub {
         text: &Text,
         parts: bool,
         captured_conn: Option<u32>,
+        hidden: &[u128],
     ) {
         if targets.is_empty() {
             return;
@@ -813,12 +882,14 @@ impl Hub {
             if !capture_sender {
                 self.send_command_chat(i, message.as_ref(), &outgoing, || msg.clone());
             }
-            // A player who asked not to be sent private messages (`player_hide_messages`) is not
-            // sent it; the sender's own line stays.
+            // A player who asked not to be sent private messages (`player_hide_messages`), or
+            // whom `whisper_recipient` kept this sender's line from, is not sent the incoming
+            // line; the sender's own line stays.
             if !self
                 .lan
                 .shared
                 .hides_line(self.guests[t].uuid, crate::lan::SystemLine::Whisper)
+                && !hidden.contains(&self.guests[t].uuid)
                 && !(capture_sender && t == i)
             {
                 self.send_command_chat(t, message.as_ref(), &incoming, || msg.clone());
@@ -844,6 +915,7 @@ impl Hub {
         targets: &[super::super::RosterEntry],
         text: &Text,
         parts: bool,
+        hidden: &[u128],
     ) {
         let (uuid, name) = (self.guests[i].uuid, self.guests[i].name.clone());
         let msg = shown(text, parts);
@@ -868,6 +940,7 @@ impl Hub {
                 .lan
                 .shared
                 .hides_line(e.uuid, crate::lan::SystemLine::Whisper)
+                || hidden.contains(&e.uuid)
             {
                 continue;
             }

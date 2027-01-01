@@ -1,4 +1,4 @@
-//! The dedicated server's chat filter (docs/chat-filter.md), without the game: `server.toml`'s
+//! The dedicated server's chat filter (docs/mutes.md), without the game: `server.toml`'s
 //! `[chat_filter]`, the matcher for the slur list (`data/slurs.txt`, or the owner's `words_file`), and
 //! the escalation (a refused message, then a mute, then a temporary ban), with the mutes kept in a file
 //! so that they outlive a restart. The server's hub (`horizon_client::lan`) asks it, through the engine's
@@ -126,7 +126,8 @@ impl Filter {
             by_first: Default::default(),
             allowed: Vec::new(),
         };
-        for line in list.lines() {
+        // Notepad can start a file with a byte order mark, which would become part of the first line.
+        for line in list.strip_prefix('\u{feff}').unwrap_or(list).lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;

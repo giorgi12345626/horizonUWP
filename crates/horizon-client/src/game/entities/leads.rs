@@ -31,6 +31,7 @@ horizon_mod_runtime::impl_attachment_lifetime!(Knot);
 /// The item context of a leash success (`InteractionResult.Success`): tying
 /// held mobs to this one and the holder's detach are `withoutItem`, so item
 /// criteria see an empty hand; shears and a new lead keep the used item.
+#[derive(PartialEq, Eq)]
 pub(super) enum LeashInteraction {
     WithItem,
     WithoutItem,
@@ -239,7 +240,7 @@ fn leash_ends(
         }
         ropes.push(Rope {
             holder,
-            here: lerp3(m.previous, m.position),
+            here: m.presentation_pose().feet(alpha as f32),
             body: body_of(m.previous_body_yaw, m.body_yaw),
             offset: leash::leash_offset(m),
             quad: leash::supports_quad_leash(m.species()).then(|| leash::quad_leash_offsets(m)),
@@ -309,7 +310,7 @@ fn leash_ends(
                     && let Some(holder_points) = leash::quad_holder_offsets(o)
                 {
                     let roper_body = body_of(o.previous_body_yaw, o.body_yaw);
-                    let holder_pos = lerp3(o.previous, o.position);
+                    let holder_pos = o.presentation_pose().feet(alpha as f32);
                     let mut pairs = [(glam::DVec3::ZERO, glam::DVec3::ZERO); 4];
                     for (pair, (mine, theirs)) in
                         pairs.iter_mut().zip(offsets.into_iter().zip(holder_points))
@@ -321,7 +322,7 @@ fn leash_ends(
                     ends.push(RopeEnds::Quad(pairs));
                     continue;
                 }
-                lerp3(o.previous, o.position) + glam::DVec3::new(0.0, o.eye_height() * 0.7, 0.0)
+                o.presentation_pose().feet(alpha as f32) + glam::DVec3::Y * (o.eye_height() * 0.7)
             }
             Holder::Boat(id) => {
                 let Some(o) = boat_index.get(id).map(|i| &boats[i]) else {
@@ -783,17 +784,16 @@ impl Game<'_> {
     /// when that is not where it is now.
     fn drop_leash(&mut self, id: u32, drop: bool, sound: bool, used: bool, from: Option<[f64; 3]>) {
         let killer = self.lead_killers.remove(&id).map(|(killer, _)| killer);
-        let Some((at, kind, holder)) = self.mobs.iter_mut().find(|m| m.id == id).and_then(|m| {
-            let holder = m.extra.leash;
-            horizon_client::mobs::leash::remove(m)?;
-            Some((
-                from.unwrap_or([m.position.x, m.position.y, m.position.z]),
-                super::native_hooks::mob_kind(m),
-                holder,
-            ))
-        }) else {
+        let Some(i) = self.mobs.iter().position(|m| m.id == id) else {
             return;
         };
+        let m = &mut self.mobs[i];
+        let holder = m.extra.leash;
+        if horizon_client::mobs::leash::remove(m).is_none() {
+            return;
+        }
+        let at = from.unwrap_or([m.position.x, m.position.y, m.position.z]);
+        let kind = super::native_hooks::mob_kind(m);
         self.notify_knot_leashee_removed(holder, id);
         self.native_entity_unleash(id, &kind);
         if used
@@ -839,6 +839,39 @@ impl Game<'_> {
             }
         }
     }
+    pub(super) fn saved_leash_holder(
+        &self,
+        pending: Pending,
+    ) -> Option<(Holder, Option<[i32; 4]>)> {
+        let player_uuid = self.level.player_uuid.unwrap_or([0, 0, 0, 1]);
+        let is_guest = |u| {
+            self.lan.as_ref().is_some_and(|h| {
+                h.hub
+                    .guests
+                    .iter()
+                    .any(|g| horizon_client::lan::playerdata::uuid_ints(g.uuid) == u)
+            })
+        };
+        // The server knows its owner's UUID before the player joins. Keep
+        // both their real and legacy leashes pending until the body exists.
+        let owner_uuid = self
+            .serving
+            .as_ref()
+            .map(|s| s.owner)
+            .or_else(|| self.lan.as_ref().and_then(|h| h.hub.singleplayer_owner))
+            .map(horizon_client::lan::playerdata::uuid_ints)
+            .filter(|&u| is_guest(u));
+        resolve_pending_leash(
+            pending,
+            player_uuid,
+            owner_uuid,
+            is_guest,
+            |u| self.mob_by_uuid(u),
+            |u| self.boat_by_uuid(u),
+            |u| self.knot_by_uuid(u),
+        )
+    }
+
     /// Holders read from a save become real once the entity is found; a
     /// holder that never shows up drops the lead after 100 ticks.
     pub(super) fn tick_leads(&mut self) {
@@ -849,33 +882,11 @@ impl Game<'_> {
             self.lead_killers
                 .retain(|id, (_, at)| *at != dim || mobs.iter().any(|m| m.id == *id && !m.removed));
         }
-        let player_uuid = self.level.player_uuid.unwrap_or([0, 0, 0, 1]);
-        let owner_uuid = self
-            .serving
-            .as_ref()
-            .map(|s| s.owner)
-            .or_else(|| self.lan.as_ref().and_then(|h| h.hub.singleplayer_owner))
-            .map(horizon_client::lan::playerdata::uuid_ints);
         for i in 0..self.mobs.len() {
             let Some(pending) = self.mobs[i].extra.leash_pending else {
                 continue;
             };
-            let holder = resolve_pending_leash(
-                pending,
-                player_uuid,
-                owner_uuid,
-                |u| {
-                    self.lan.as_ref().is_some_and(|h| {
-                        h.hub
-                            .guests
-                            .iter()
-                            .any(|g| horizon_client::lan::playerdata::uuid_ints(g.uuid) == u)
-                    })
-                },
-                |u| self.mob_by_uuid(u),
-                |u| self.boat_by_uuid(u),
-                |u| self.knot_by_uuid(u),
-            );
+            let holder = self.saved_leash_holder(pending);
             if let Some((Holder::Knot(_), _)) = holder {
                 self.forget_untied_knots();
             }
@@ -920,6 +931,18 @@ impl Game<'_> {
             leash_player,
             level_player_uuid,
             |id| self.mob_uuid(id),
+        );
+    }
+    /// The lead of `m` in the compound an `nbt` condition reads: the lead it has now, not the one it
+    /// was loaded with.
+    pub(super) fn put_leash(&self, m: &horizon_client::mobs::Mob, tag: &mut Tag) {
+        write_mob_leash_tag(
+            tag,
+            m.extra.leash,
+            m.extra.leash_pending,
+            m.extra.leash_player,
+            self.level.player_uuid,
+            |id| self.persist.uuid_of(id).unwrap_or_default(),
         );
     }
     #[cfg(test)]
@@ -1067,7 +1090,13 @@ impl Game<'_> {
             .filter(|&i| self.mobs[i].extra.leash == Some(Holder::Knot(knot_pos)))
             .collect();
         let existing_boats = self.boats_on(Holder::Knot(knot_pos));
-        let held_item = self.held().map(|s| s.item.to_string());
+        let used = self.held().cloned();
+        let held_item = used.as_ref().map(|s| s.item.to_string());
+        // For PlayerInteractTrigger below: the click may take the knot away.
+        let clicked = knot_hit
+            .then(|| self.level_entity(self.knot_id(knot_pos) as i32))
+            .flatten()
+            .map(|knot| self.clicked_view(knot));
         let sneaking = self.keys.held(Action::Sneak);
         // `Entity.shearOffAllLeashConnections`: shears snip every lead on the knot. A knot with
         // none drops nothing, so `dropAllLeashConnections` is false: no event, snip or wear, and
@@ -1086,6 +1115,9 @@ impl Game<'_> {
             self.audio
                 .play("minecraft:item.shears.snip", Some(at), 1.0, 1.0);
             self.damage_held_tool();
+            if let Some(target) = &clicked {
+                self.trigger_taken_click(used.as_ref(), target);
+            }
             return true;
         }
         let in_hand = self.player_leashed(center);
@@ -1144,6 +1176,9 @@ impl Game<'_> {
             };
             self.lead_game_event("minecraft:block_attach", event_at);
             self.lead_sound("tied", at);
+            if let Some(target) = &clicked {
+                self.trigger_taken_click(used.as_ref(), target);
+            }
             self.swing_arm();
         }
         attached

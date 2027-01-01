@@ -63,15 +63,21 @@ pub(super) fn refused(path: &Path, stamp: Option<u64>) -> bool {
 pub(super) struct NativeShaders {
     /// The resolved pack path, of either kind (`game/interface/shader_packs.rs`); empty: none.
     pub picked: String,
+    /// The level or resource reload stopped waiting for this build. Keep polling it
+    /// without covering the world again. A new build gets its own overlay.
+    pub overlay_timed_out: bool,
     /// Last server-tag-driven classic pack rebuild, shared across replacement PackIds.
     pub classic_retagged_at: Option<Instant>,
     /// The pack's files when it was last read (`fingerprint`).
     stamp: Option<u64>,
     looked: Option<Instant>,
     selection: String,
+    // The shared loader cache can be updated by a different split-screen player.
+    refused_here: bool,
     resolved: PathBuf,
     resolved_at: Option<Instant>,
     resolved_exists: Option<bool>,
+    switched_off: Option<bool>,
     /// `shape`'s last reading, with the look and the outcome it was read for.
     shape: Option<(
         (Option<Instant>, Option<bool>),
@@ -98,6 +104,15 @@ pub(super) struct NativeShaders {
 }
 
 impl NativeShaders {
+    /// The pick for which the loader has no drawing version. Use the cached path:
+    /// a manifest being edited may no longer resolve by id.
+    pub fn refused_selection(&self) -> Option<(&str, &str)> {
+        if !self.refused_here || self.selection.is_empty() {
+            return None;
+        }
+        Some((&self.selection, self.resolved.file_name()?.to_str()?))
+    }
+
     /// Gives `renderer` the frame's entity runs, its ray-only entities and the hand's ids.
     pub fn hand_over(&mut self, renderer: &mut horizon_client::gfx::Renderer) {
         renderer.take_entity_runs(self.entity_runs.get_mut(), self.posed_runs.get_mut());
@@ -125,13 +140,14 @@ impl NativeShaders {
             let keep_path = unresolved
                 && self.selection == picked
                 && self.resolved_at.is_some()
-                && Pack::read_manifest(&self.resolved).is_err();
+                && Pack::cached_manifest(&self.resolved).is_err();
             if !keep_path {
                 self.resolved = resolved;
             }
             self.selection = picked.to_owned();
             self.resolved_at = Some(Instant::now());
             self.resolved_exists = None;
+            self.switched_off = None;
         }
         self.resolved.clone()
     }
@@ -141,6 +157,13 @@ impl NativeShaders {
         *self
             .resolved_exists
             .get_or_insert_with(|| self.resolved.exists())
+    }
+
+    /// Whether the pick's own options switch it off, as of the current look: nothing of it runs.
+    pub fn switched_off(&mut self) -> bool {
+        *self
+            .switched_off
+            .get_or_insert_with(|| horizon_client::shader_pack_list::switched_off(&self.resolved))
     }
 
     /// The pick's shape, read by `read` again only when `resolve_path` looked at the disk again,
@@ -172,6 +195,7 @@ impl NativeShaders {
     }
 
     pub fn select(&mut self, name: &str) {
+        self.refused_here = false;
         self.picked = name.to_owned();
         self.classic_retagged_at = None;
         self.stamp = None;
@@ -185,12 +209,13 @@ impl NativeShaders {
         self.looked = None;
         self.shape = None;
         self.resolved_exists = None;
+        self.switched_off = None;
     }
 
     /// The world's block tags changed: a pack whose `[[materials]] blocks` name one is built
     /// again by the next scan, as an edit to its files would be.
     pub fn retag(&mut self) {
-        if !Pack::read_manifest(&self.resolved).is_ok_and(|m| m.material_block_tags()) {
+        if !Pack::cached_manifest(&self.resolved).is_ok_and(|m| m.material_block_tags()) {
             return;
         }
         self.stamp = self.stamp.map(|s| s.wrapping_add(1));
@@ -387,28 +412,9 @@ impl Game<'_> {
     /// (`horizon-ctl screenshot`, `screenshot-sequence`): resolves any newly picked pack or saved
     /// option values, starts its build immediately, and waits for it to finish and install.
     pub(in crate::game) fn settle_native_shader_pack(&mut self) {
-        let selected = super::shader_packs::picked_pack(&self.settings).to_owned();
-        let path = self.native_shaders.resolve_path(
-            Self::shader_packs_dir,
-            &selected,
-            super::shader_packs::dev_pack().is_some(),
-        );
-        let file = path.file_name().unwrap_or_default().to_string_lossy();
-        let picked = if selected.is_empty()
-            || super::shader_packs::active_pack(&file, &self.settings.mods).is_empty()
-        {
-            String::new()
-        } else {
-            path.to_string_lossy().into_owned()
-        };
-        if self.native_shaders.picked != picked {
-            self.native_shaders.select(&picked);
-            self.set_translucent_layers(Vec::new());
-            self.pack_ids = None;
-            if let Some(renderer) = &mut self.renderer {
-                renderer.drop_shader_packs();
-            }
-        }
+        // A capture is of the options as they are saved now, which can switch the pack off.
+        self.native_shaders.check_now();
+        let (selected, path, picked) = self.follow_pick();
         // Ensure the renderer's frame format matches the newly selected pack before compiling it,
         // with its manifest as it is now.
         self.native_shaders.check_now();
@@ -476,6 +482,10 @@ impl Game<'_> {
                 return stale;
             }
             ScanAction::CachedRefusal => {
+                self.native_shaders.refused_here = !self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|r| r.shader_pack_kind() == Some("native"));
                 // The requested revision is already known to fail: cancel any in-flight build for
                 // an older revision so it cannot install over this refusal.
                 if let Some(renderer) = &mut self.renderer {
@@ -489,6 +499,7 @@ impl Game<'_> {
         if self.renderer.is_none() {
             return false;
         }
+        self.native_shaders.overlay_timed_out = false;
         let manifest_refused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let context = NativePackJobContext {
             path: path.to_path_buf(),
@@ -691,6 +702,7 @@ impl Game<'_> {
                 meta,
             } => {
                 remember_look(&context.path, context.stamp, true, false, true);
+                self.native_shaders.refused_here = false;
                 self.sync_native_material_maps(meta.manifest.material.is_some());
                 self.set_translucent_layers(meta.translucent);
                 if let (Some(words), Some(renderer)) = (meta.block_words, &mut self.renderer) {
@@ -731,6 +743,7 @@ impl Game<'_> {
             .renderer
             .as_ref()
             .is_some_and(|r| r.shader_pack_kind() == Some("native"));
+        self.native_shaders.refused_here = manifest_refused || !running;
         remember_look(
             &context.path,
             context.stamp,
@@ -769,8 +782,7 @@ impl Game<'_> {
             }
             // An existing resource load resets this pack's stamp when it applies. Let it
             // finish before changing what its workers read; the next build rechecks demand.
-            if self.rest_loader.is_none() && self.pack_reload.is_none() && !self.pending_pack_reload
-            {
+            if self.rest_loader.is_none() && !self.pack_reload_busy() {
                 horizon_client::sprites::set_labpbr_maps(material_maps);
                 log::info!("Horizon: reloading resources for native pack material-map demand");
                 self.reload_packs();
@@ -847,18 +859,21 @@ fn not_drawn(m: &Manifest) -> Option<&'static str> {
 /// A hash of the names, sizes and modification times of the pack's files and of its saved
 /// option values (`None` when the pack is unreadable).
 pub(super) fn fingerprint(path: &Path) -> Option<u64> {
-    fn walk(path: &Path, hasher: &mut std::hash::DefaultHasher) -> Option<()> {
+    fn walk(path: &Path, hasher: &mut std::hash::DefaultHasher, native: bool) -> Option<()> {
         let meta = std::fs::metadata(path).ok()?;
         path.hash(hasher);
         if meta.is_dir() {
             let mut entries: Vec<_> = std::fs::read_dir(path)
                 .ok()?
                 .flatten()
+                // Match the native package reader: editor swap files and .git are
+                // not inputs, even when they change faster than the pack builds.
+                .filter(|e| !native || !e.file_name().as_encoded_bytes().starts_with(b"."))
                 .map(|e| e.path())
                 .collect();
             entries.sort();
             for entry in entries {
-                walk(&entry, hasher)?;
+                walk(&entry, hasher, native)?;
             }
         } else {
             meta.len().hash(hasher);
@@ -867,12 +882,13 @@ pub(super) fn fingerprint(path: &Path) -> Option<u64> {
         Some(())
     }
     let mut hasher = std::hash::DefaultHasher::new();
-    walk(path, &mut hasher)?;
+    let native = horizon_shader_api::package::is_pack(path);
+    walk(path, &mut hasher, native)?;
     // The player's option values, when there are any.
-    if let Ok(manifest) = Pack::read_manifest(path) {
+    if let Ok(manifest) = Pack::cached_manifest(path) {
         let values_pack = horizon_client::shader_pack_list::native_values_pack(path, &manifest.id);
         let values = horizon_client::shader_pack_list::values_path(&values_pack);
-        let _ = walk(&values, &mut hasher);
+        let _ = walk(&values, &mut hasher, false);
     }
     Some(hasher.finish())
 }
@@ -881,6 +897,24 @@ pub(super) fn fingerprint(path: &Path) -> Option<u64> {
 mod tests {
     use super::not_drawn;
     use horizon_shader_api::Manifest;
+
+    #[test]
+    fn only_refusals_without_a_drawing_version_mark_the_pick() {
+        use super::{NativeShaders, remember_look};
+        let mut state = NativeShaders::default();
+        let path = state.resolve_path(|| "refusal-test".into(), "selected", true);
+        assert_eq!(state.refused_selection(), None);
+        // A guest's failed stage must not change the host's running pack.
+        remember_look(&path, None, false, false, false);
+        assert_eq!(state.refused_selection(), None);
+        state.refused_here = true;
+        remember_look(&path, None, true, false, false);
+        assert_eq!(state.refused_selection(), Some(("selected", "selected")));
+        state.forget_selection();
+        assert_eq!(state.refused_selection(), None);
+        state.select("another");
+        assert!(!state.refused_here);
+    }
 
     #[test]
     fn outcomes_and_refusals_survive_renderer_resets() {
@@ -914,6 +948,31 @@ mod tests {
              [[post]]\nfile = \"post.wgsl\"\n{extra}"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn editor_files_do_not_retry_a_refused_native_pack() {
+        use super::{NativeShaders, ScanAction, fingerprint, remember};
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path();
+        std::fs::write(pack.join(horizon_shader_api::MANIFEST),
+            "schema=1\nid='probe'\nname='Probe'\nversion='1'\napi='0.2'\n[[post]]\nfile='post.wgsl'\n").unwrap();
+        let stage = pack.join("post.wgsl");
+        std::fs::write(&stage, "broken").unwrap();
+        let mut state = NativeShaders::default();
+        let now = std::time::Instant::now();
+        let stamp = fingerprint(pack);
+        remember(pack, stamp, false);
+        std::fs::write(pack.join(".post.wgsl.swp"), "editing").unwrap();
+        assert_eq!(
+            state.reconcile_stamp(pack, fingerprint(pack), now),
+            ScanAction::CachedRefusal
+        );
+        std::fs::write(&stage, "changed").unwrap();
+        assert!(matches!(
+            state.reconcile_stamp(pack, fingerprint(pack), now),
+            ScanAction::Build { .. }
+        ));
     }
 
     #[test]

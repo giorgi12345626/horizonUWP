@@ -551,6 +551,14 @@ pub fn generate(
     origin: &SpriteOrigin,
     load: &dyn Fn(&str, &str) -> Option<std::sync::Arc<Image>>,
 ) -> Option<Image> {
+    generate_within(origin, load, usize::MAX)
+}
+/// [`generate`], skipping regions and palette outputs over `limit` bytes before allocating them.
+pub fn generate_within(
+    origin: &SpriteOrigin,
+    load: &dyn Fn(&str, &str) -> Option<std::sync::Arc<Image>>,
+    limit: usize,
+) -> Option<Image> {
     match origin {
         SpriteOrigin::File(_) => None,
         SpriteOrigin::Pixels(image) => Some(image.clone()),
@@ -586,6 +594,14 @@ pub fn generate(
             // `NativeImage` allocation does, a size that doesn't fit or a refused allocation skips
             // the sprite instead of ending the process. Every offset below is under this size.
             let bytes = usize::try_from(width * height * 4).ok();
+            if bytes.is_some_and(|bytes| bytes > limit) {
+                log::warn!(
+                    "atlas region {} of {texture}: {width}x{height} is over the {limit} bytes \
+                     left for cut sprites; skipped",
+                    region.sprite
+                );
+                return None;
+            }
             let mut out = Vec::new();
             let Some(bytes) = bytes.filter(|&bytes| out.try_reserve_exact(bytes).is_ok()) else {
                 log::warn!(
@@ -646,6 +662,9 @@ pub fn generate(
             palette,
         } => {
             let image = load(texture, "textures")?;
+            if image.2.len() > limit {
+                return None;
+            }
             let (w, h) = (image.0, image.1);
             let key = load(palette_key, "textures/palettes")?;
             let target = load(palette, "textures/palettes")?;

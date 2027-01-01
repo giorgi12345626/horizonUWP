@@ -11,7 +11,7 @@ use horizon_core::random::RandomSource;
 use std::collections::HashMap;
 
 // Copper golem state: `variant` the weathering (0 unaffected .. 3 oxidized),
-// `variant3` the `CopperGolemState`, `main_hand` with `ints[1]` the carried
+// `variant3` the `CopperGolemState`, the main hand the carried
 // stack, the saddle slot the antenna (`EQUIPMENT_SLOT_ANTENNA`), `vector[0]`
 // the next weathering tick (-1 unset, -2 waxed), `ints[0]` the idle animation
 // start tick, `opened_chest` the `openedChestPos`. AnimationState slots: idle
@@ -166,10 +166,15 @@ pub fn update_weathering(
 pub fn anim(m: &Mob, s: &State, p: &mut Poses, animations: &HashMap<String, Animation>) {
     p.xrot("head", s.x_rot.to_radians());
     p.yrot("head", s.y_rot.to_radians());
-    let get = |n: &str| animations.get(&format!("CopperGolemAnimation.COPPER_GOLEM_{n}"));
+    // Full names: built per golem per frame they were a third of its draw.
+    macro_rules! name {
+        ($n:literal) => {
+            concat!("CopperGolemAnimation.COPPER_GOLEM_", $n)
+        };
+    }
     let holding = m.extra.main_hand_id().is_some() || m.extra.off_hand_id().is_some();
     if holding {
-        if let Some(a) = get("WALK_ITEM") {
+        if let Some(a) = animations.get(name!("WALK_ITEM")) {
             a.apply_walk(s.pos, s.speed, 2.0, 2.5, p);
         }
         // poseHeldItemArmsIfStill.
@@ -181,17 +186,19 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses, animations: &HashMap<String, Anim
         left[3] = left[3].min(-0.872_664_6);
         left[4] = left[4].max(0.113_446_4);
         left[5] = left[5].max(0.064_577_185);
-    } else if let Some(a) = get("WALK") {
+    } else if let Some(a) = animations.get(name!("WALK")) {
         a.apply_walk(s.pos, s.speed, 2.0, 2.5, p);
     }
     for (state, name) in [
-        (&m.anim.states[0], "IDLE"),
-        (&m.anim.states[1], "CHEST_INTERACTION_NOITEM_GET"),
-        (&m.anim.states[2], "CHEST_INTERACTION_NOITEM_NOGET"),
-        (&m.anim.states[3], "CHEST_INTERACTION_ITEM_DROP"),
-        (&m.anim.states[4], "CHEST_INTERACTION_ITEM_NODROP"),
+        (&m.anim.states[0], name!("IDLE")),
+        (&m.anim.states[1], name!("CHEST_INTERACTION_NOITEM_GET")),
+        (&m.anim.states[2], name!("CHEST_INTERACTION_NOITEM_NOGET")),
+        (&m.anim.states[3], name!("CHEST_INTERACTION_ITEM_DROP")),
+        (&m.anim.states[4], name!("CHEST_INTERACTION_ITEM_NODROP")),
     ] {
-        if let (Some(ms), Some(a)) = (state.millis(s.age), get(name)) {
+        if let Some(ms) = state.millis(s.age)
+            && let Some(a) = animations.get(name)
+        {
             a.apply(ms, 1.0, p);
         }
     }

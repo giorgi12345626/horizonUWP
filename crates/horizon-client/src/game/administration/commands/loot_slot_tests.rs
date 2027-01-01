@@ -2,10 +2,15 @@ use crate::game::commands::items::Slot;
 use crate::game::{Audio, Game, Options, Progress, Settings, load_resources};
 
 fn with_game(check: impl FnOnce(&mut Game<'_>)) {
+    with_float_providers(&[], check);
+}
+
+/// A game with these `context_float_provider`s in place of vanilla's.
+fn with_float_providers(floats: &[(&str, &str)], check: impl FnOnce(&mut Game<'_>)) {
     let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
     let scratch = tempfile::tempdir().unwrap();
     let settings = Settings::default();
-    let loaded = load_resources(
+    let mut loaded = load_resources(
         horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
         Vec::new(),
         None,
@@ -18,6 +23,16 @@ fn with_game(check: impl FnOnce(&mut Game<'_>)) {
         &mut |_, _| unreachable!(),
     )
     .unwrap();
+    if !floats.is_empty() {
+        let dir = scratch.path().join("data/minecraft/context_float_provider");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, provider) in floats {
+            std::fs::write(dir.join(format!("{name}.json")), provider).unwrap();
+        }
+        let resources = std::sync::Arc::get_mut(&mut loaded.resources).unwrap();
+        resources.rest.get_mut().unwrap().providers =
+            horizon_client::providers::Providers::load(scratch.path());
+    }
     let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
     options.resources = root.clone();
     options.game_dir = Some(scratch.path().to_path_buf());
@@ -62,6 +77,194 @@ fn item_replace_jukebox_accepts_music_disc_cat() {
             game.slot_get(&Slot::Block([4, 200, 4], 0))
                 .map(|s| (s.item.to_string(), s.count)),
             Some(("minecraft:music_disc_cat".into(), 1))
+        );
+    });
+}
+
+/// `SetItemCountFunction` takes any `ContextIntProvider`, and `Registry.byNameCodec` reads a type
+/// without a namespace as `minecraft`'s.
+#[test]
+#[ignore = "daily"]
+fn item_modify_reads_binomial_counts_and_types_without_a_namespace() {
+    with_game(|game| {
+        assert!(game.run_command("setblock 4 200 4 chest"));
+        for (modifier, count) in [
+            (r#"{type:"set_count",count:5}"#, 5),
+            (
+                r#"{type:"minecraft:set_count",count:{type:"minecraft:binomial",n:10,p:1.0}}"#,
+                10,
+            ),
+            (
+                r#"{type:"set_count",count:{type:"uniform",min:{type:"binomial",n:7,p:1.0},max:7}}"#,
+                7,
+            ),
+            (
+                r#"{type:"set_count",count:{type:"conditional",condition:{type:"all_of",terms:[]},on_true:7,on_false:3}}"#,
+                7,
+            ),
+            (
+                r#"{type:"set_count",count:{type:"number_dispatcher",cases:[{condition:{type:"any_of",terms:[]},value:7}],default:3}}"#,
+                3,
+            ),
+            (
+                r#"{type:"set_count",count:{type:"weighted_list",distribution:[{data:7,weight:1}]}}"#,
+                7,
+            ),
+            (r#"{type:"set_count",count:{type:"constant",value:3}}"#, 3),
+        ] {
+            assert!(
+                game.run_command("item replace block 4 200 4 container.0 with minecraft:stone")
+            );
+            assert!(game.run_command(&format!("item modify block 4 200 4 container.0 {modifier}")));
+            assert_eq!(
+                game.slot_get(&Slot::Block([4, 200, 4], 0)).map(|s| s.count),
+                Some(count),
+                "{modifier}"
+            );
+        }
+    });
+}
+
+/// `LimitCount` and `SetItemDamageFunction` take any number provider, and one that divides by zero
+/// reads as 0, as does a storage that holds none. `Mth.nextFloat` takes the minimum of a range that
+/// runs backwards.
+#[test]
+#[ignore = "daily"]
+fn item_modify_limits_and_damages_by_number_providers() {
+    let three = r#"{type:"minecraft:constant",value:3}"#;
+    let twenty = r#"{type:"minecraft:constant",value:20}"#;
+    let half = r#"{type:"minecraft:constant",value:0.5}"#;
+    let zero = r#"{type:"minecraft:div",left:1,right:0}"#;
+    let stored = r#"{type:"minecraft:storage",storage:"test:numbers",path:"a"}"#;
+    let picked = format!(
+        r#"{{type:"conditional",condition:{{type:"any_of",terms:[]}},on_true:5,on_false:{three}}}"#
+    );
+    let limit = |limit: &str| format!(r#"{{type:"minecraft:limit_count",limit:{limit}}}"#);
+    let damage = |damage: &str| format!(r#"{{type:"minecraft:set_damage",damage:{damage}}}"#);
+    let backwards = r#"{"type":"uniform","min":0.5,"max":-99.0}"#;
+    with_float_providers(&[("backwards", backwards)], |game| {
+        assert!(game.run_command("setblock 4 200 4 chest"));
+        for (item, modifier, expected) in [
+            ("stone 10", limit("{max:3}"), (3, 0)),
+            ("stone 10", limit("{min:20}"), (20, 0)),
+            ("stone 10", limit("{min:4,max:16}"), (10, 0)),
+            ("stone 10", limit("{min:20,max:5}"), (20, 0)),
+            ("stone 10", limit(&format!("{{max:{three}}}")), (3, 0)),
+            ("stone 10", limit(&format!("{{min:{twenty}}}")), (20, 0)),
+            ("stone 10", limit(&format!("{{max:{picked}}}")), (3, 0)),
+            (
+                "stone 10",
+                limit(&format!(r#"{{max:{{type:"add",inputs:[{picked}]}}}}"#)),
+                (3, 0),
+            ),
+            ("stone 10", limit(&format!("{{max:{zero}}}")), (0, 0)),
+            ("stone 10", limit(&format!("{{max:{stored}}}")), (0, 0)),
+            ("iron_sword", damage("0.5"), (1, 125)),
+            ("iron_sword", damage(half), (1, 125)),
+            (
+                "iron_sword",
+                damage(&format!(r#"{{type:"uniform",min:{half},max:{half}}}"#)),
+                (1, 125),
+            ),
+            ("iron_sword", damage(backwards), (1, 125)),
+            ("iron_sword", damage(r#""backwards""#), (1, 125)),
+            (
+                "iron_sword",
+                damage(r#"{type:"minecraft:mul",inputs:[0.5,1.0]}"#),
+                (1, 125),
+            ),
+            (
+                "iron_sword",
+                damage(r#"{type:"minecraft:div",left:1.0,right:0.0}"#),
+                (1, 250),
+            ),
+        ] {
+            assert!(game.run_command(&format!(
+                "item replace block 4 200 4 container.0 with minecraft:{item}"
+            )));
+            assert!(game.run_command(&format!("item modify block 4 200 4 container.0 {modifier}")));
+            let found = game
+                .slot_get(&Slot::Block([4, 200, 4], 0))
+                .map(|s| (s.count, s.damage));
+            assert_eq!(found.unwrap_or_default(), expected, "{modifier}");
+        }
+        // `ContextFloatProviders.DIRECT_CODEC`: a number or a provider with its `type`.
+        assert!(
+            game.run_command("item replace block 4 200 4 container.0 with minecraft:iron_sword")
+        );
+        let untyped = damage("{min:0.5,max:0.5}");
+        assert!(!game.run_command(&format!("item modify block 4 200 4 container.0 {untyped}")));
+        let kept = game.slot_get(&Slot::Block([4, 200, 4], 0)).unwrap();
+        assert_eq!((kept.count, kept.damage), (1, 0));
+    });
+}
+
+/// `StoredNumberAccess.getNumericTag`: a path that finds one number reads it, through
+/// `Number.intValue` or `floatValue`; anything else is the fallback.
+#[test]
+#[ignore = "daily"]
+fn item_modify_reads_numbers_from_command_storage() {
+    with_game(|game| {
+        assert!(game.run_command("setblock 4 200 4 chest"));
+        assert!(game.run_command(
+            r#"data merge storage test:numbers {a:4,d:3.9d,half:0.5f,text:"9",many:[1,2]}"#
+        ));
+        let stored = |path: &str| {
+            format!(r#"{{type:"storage",storage:"test:numbers",path:"{path}",fallback:6}}"#)
+        };
+        let count = |n: &str| format!(r#"{{type:"set_count",count:{n}}}"#);
+        for (item, modifier, expected) in [
+            ("stone", count(&stored("a")), (4, 0)),
+            ("stone", count(&stored("d")), (3, 0)),
+            ("stone", count(&stored("text")), (6, 0)),
+            ("stone", count(&stored("many[]")), (6, 0)),
+            ("stone", count(&stored("unset")), (6, 0)),
+            // `NbtPathArgument` reads up to a space.
+            ("stone", count(&stored("a b")), (4, 0)),
+            (
+                "stone 10",
+                format!(
+                    r#"{{type:"limit_count",limit:{{max:{{type:"add",inputs:[{},1]}}}}}}"#,
+                    stored("a")
+                ),
+                (5, 0),
+            ),
+            (
+                "iron_sword",
+                format!(r#"{{type:"set_damage",damage:{}}}"#, stored("half")),
+                (1, 125),
+            ),
+        ] {
+            assert!(game.run_command(&format!(
+                "item replace block 4 200 4 container.0 with minecraft:{item}"
+            )));
+            assert!(game.run_command(&format!("item modify block 4 200 4 container.0 {modifier}")));
+            let found = game
+                .slot_get(&Slot::Block([4, 200, 4], 0))
+                .map(|s| (s.count, s.damage));
+            assert_eq!(found, Some(expected), "{modifier}");
+        }
+        // `StoredNumberAccess.MAP_CODEC` needs both fields, and a path that parses.
+        for fields in [
+            r#"storage:"test:numbers""#,
+            r#"path:"a""#,
+            r#"storage:"test:numbers",path:"a..b""#,
+            r#"storage:"Not An Id",path:"a""#,
+        ] {
+            let modifier = count(&format!(r#"{{type:"storage",{fields}}}"#));
+            assert!(
+                !game.run_command(&format!("item modify block 4 200 4 container.0 {modifier}")),
+                "{modifier}"
+            );
+        }
+        assert!(game.run_command(&format!(
+            r#"item modify block 4 200 4 container.0 {{type:"set_enchantments",enchantments:{{"minecraft:unbreaking":{}}}}}"#,
+            stored("d")
+        )));
+        let sword = game.slot_get(&Slot::Block([4, 200, 4], 0)).unwrap();
+        assert_eq!(
+            sword.crafting_enchantments(),
+            [("minecraft:unbreaking".into(), 3)]
         );
     });
 }
@@ -692,7 +895,9 @@ fn comparator_pending(game: &Game<'_>) -> bool {
     use horizon_core::{position::BlockPos, ticks::TickTypeId};
     let state = game.world.block(5, 200, 4);
     let kind = TickTypeId(u32::from(game.res.behaviours().block(state).0));
-    game.block_ticks.blocks.has_scheduled(BlockPos::new(5, 200, 4), kind)
+    game.block_ticks
+        .blocks
+        .has_scheduled(BlockPos::new(5, 200, 4), kind)
 }
 
 fn beside_comparator(game: &mut Game<'_>, block: &str) {
@@ -710,11 +915,19 @@ fn block_command_hopper_replacement_leaves_comparator_asleep() {
         assert!(game.run_command(
             r#"setblock 8 200 4 chest{Items:[{Slot:0b,id:"minecraft:stone",count:99}]}"#
         ));
-        assert_eq!(game.slot_get(&Slot::Block([8, 200, 4], 0)).unwrap().count, 99);
-        assert!(game.run_command(
-            "item replace block 4 200 4 container.0 from block 8 200 4 container.0"
-        ));
-        assert_eq!(game.slot_get(&Slot::Block([4, 200, 4], 0)).unwrap().count, 64);
+        assert_eq!(
+            game.slot_get(&Slot::Block([8, 200, 4], 0)).unwrap().count,
+            99
+        );
+        assert!(
+            game.run_command(
+                "item replace block 4 200 4 container.0 from block 8 200 4 container.0"
+            )
+        );
+        assert_eq!(
+            game.slot_get(&Slot::Block([4, 200, 4], 0)).unwrap().count,
+            64
+        );
         assert!(!comparator_pending(game));
     });
 }
@@ -727,7 +940,10 @@ fn block_command_same_furnace_input_leaves_comparator_asleep() {
     with_game(|game| {
         beside_comparator(game, LOADED_FURNACE);
         assert!(game.run_command("item replace block 4 200 4 container.0 with stone 64"));
-        assert_eq!(game.slot_get(&Slot::Block([4, 200, 4], 0)).unwrap().count, 64);
+        assert_eq!(
+            game.slot_get(&Slot::Block([4, 200, 4], 0)).unwrap().count,
+            64
+        );
         assert!(!comparator_pending(game));
     });
 }
@@ -776,7 +992,12 @@ fn block_command_full_matching_hopper_tracks_loot_and_signals() {
         game.run_command(r#"execute store result score #r drops run loot insert 4 200 4 loot {"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone"}]}]}"#);
         assert_eq!(game.score.board.score("#r", "drops").unwrap().value, 1);
         for slot in 0..5 {
-            assert_eq!(game.slot_get(&Slot::Block([4, 200, 4], slot)).unwrap().count, 64);
+            assert_eq!(
+                game.slot_get(&Slot::Block([4, 200, 4], slot))
+                    .unwrap()
+                    .count,
+                64
+            );
         }
         assert!(comparator_pending(game));
     });
@@ -815,8 +1036,16 @@ fn block_command_loads_only_the_name_and_lock_the_entity_supports() {
             ("beacon", true, true),
             ("chest", true, true),
         ] {
-            assert!(game.run_command(&format!("setblock 4 200 4 {block}")), "{block}");
-            assert!(game.run_command(r#"data merge block 4 200 4 {CustomName:"Test",lock:{items:"minecraft:stick"}}"#), "{block}");
+            assert!(
+                game.run_command(&format!("setblock 4 200 4 {block}")),
+                "{block}"
+            );
+            assert!(
+                game.run_command(
+                    r#"data merge block 4 200 4 {CustomName:"Test",lock:{items:"minecraft:stick"}}"#
+                ),
+                "{block}"
+            );
             let tag = game.block_entity_nbt([4, 200, 4]).unwrap();
             assert_eq!(tag.get("CustomName").is_some(), name, "{block} name");
             assert_eq!(tag.get("lock").is_some(), lock, "{block} lock");
@@ -967,4 +1196,33 @@ fn nested_edits_preserve_oversized_parents_without_signalling() {
             "minecraft:diamond"
         );
     });
+}
+
+/// `AbstractFurnaceBlockEntity.setItem` calls `setChanged` only for the input
+/// slot, so writing the fuel or result slot leaves a comparator asleep.
+#[test]
+#[ignore = "daily"]
+fn item_replace_furnace_fuel_and_result_leave_the_comparator() {
+    for kind in ["furnace", "blast_furnace", "smoker"] {
+        with_game(|game| {
+            beside_comparator(game, kind);
+            for (slot, item) in [(1, "lava_bucket 1"), (2, "raw_iron 9")] {
+                assert!(game.run_command(&format!(
+                    "item replace block 4 200 4 container.{slot} with minecraft:{item}"
+                )));
+                assert!(!comparator_pending(game), "{kind} slot {slot}: the write");
+                for tick in 0..4 {
+                    game.tick_furnace((4, 200, 4)).unwrap();
+                    assert!(!comparator_pending(game), "{kind} slot {slot}: tick {tick}");
+                }
+            }
+            // The input slot does call `setChanged`.
+            assert!(
+                game.run_command(
+                    "item replace block 4 200 4 container.0 with minecraft:raw_iron 1"
+                )
+            );
+            assert!(comparator_pending(game), "{kind}: input");
+        });
+    }
 }

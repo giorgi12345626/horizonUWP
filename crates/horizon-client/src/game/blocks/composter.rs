@@ -11,7 +11,8 @@ use horizon_client::{
 use horizon_core::{position::BlockPos, random::RandomSource};
 use horizon_world::registry::BlockStateId;
 
-/// Whether a block type provides the composter's state-backed container ports.
+/// Whether a vanilla block (`BlockRegistry::template` of a content block) provides the
+/// composter's state-backed container ports.
 pub(super) fn is_composter(kind: &str) -> bool {
     kind == "minecraft:composter"
 }
@@ -50,14 +51,17 @@ impl Game<'_> {
     pub(super) fn composter_level(&self, pos: [i32; 3]) -> Option<i32> {
         let state = self.world.block(pos[0], pos[1], pos[2]);
         let s = self.pack.assets.registry.state(state)?;
-        if !is_composter(&s.name) {
+        if !is_composter(horizon_client::block_entity_types::acts_as(
+            &s.name,
+            self.pack.assets.registry.template(&s.name),
+        )) {
             return None;
         }
         s.properties.get("level")?.parse().ok()
     }
-    /// The item's `compostable` layers provider.
+    /// `ItemStack.get(COMPOSTABLE)`'s layers provider for `stack`.
     fn compostable(&self, stack: &ItemStack) -> Option<serde_json::Value> {
-        self.items().get(&stack.item)?.compostable.clone()
+        horizon_client::providers::compostable_layers(self.items(), stack)
     }
     /// The shared `ComposterBlock.addLayer` block-interaction loot context and level random.
     fn composter_layers(&mut self, pos: [i32; 3], provider: &serde_json::Value) -> i32 {
@@ -126,12 +130,7 @@ impl Game<'_> {
     /// compostable and the composter at `pos` below level 8 (SUCCESS).
     pub(super) fn composter_takes(&self, pos: [i32; 3], held: Option<&ItemStack>) -> bool {
         self.composter_level(pos).is_some_and(|level| level < 8)
-            && held.is_some_and(|stack| {
-                self.res
-                    .items()
-                    .get(&stack.item)
-                    .is_some_and(|i| i.compostable.is_some())
-            })
+            && held.is_some_and(|stack| self.compostable(stack).is_some())
     }
     /// `HopperBlockEntity.addItem` into the composter's `InputContainer`
     /// (levels 0 to 6; one item, compostable, from above): the remainder.
@@ -249,7 +248,9 @@ impl Game<'_> {
             if remaining <= 0 {
                 break;
             }
-            let stack = villager::ext_mut(&mut self.mobs[mob]).inventory[slot].clone();
+            let Some(stack) = villager::inventory_item(&self.mobs[mob], slot).cloned() else {
+                continue;
+            };
             if !maps.villager_compostable(&stack.item) {
                 continue;
             }
@@ -294,7 +295,7 @@ impl Game<'_> {
         let inventory = &mut villager::ext_mut(&mut self.mobs[mob]).inventory;
         inventory[slot].count -= 1;
         if inventory[slot].count == 0 {
-            inventory.remove(slot);
+            villager::put_container_slot(inventory, slot, None);
         }
     }
     /// `ComposterBlock.handleFill` (level event 1500) on the client: the

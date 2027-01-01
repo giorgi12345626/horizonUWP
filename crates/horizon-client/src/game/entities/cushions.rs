@@ -244,7 +244,8 @@ impl Game<'_> {
     }
 
     /// `CushionItem.useOn`: spawn the cushion where `cushion_spawn` allows,
-    /// unless another cushion is in the way.
+    /// unless another cushion is in the way. Either refusal is its FAIL, which
+    /// ends the click, so the off hand gets no turn.
     pub(super) fn place_cushion(&mut self, hit: &Hit, stack: &ItemStack) -> bool {
         let Some(info) = self.items().get(&stack.item).cloned() else {
             return false;
@@ -261,7 +262,8 @@ impl Game<'_> {
             });
         let color = dye_index(color_override.as_deref().unwrap_or(default_color));
         let Some((position, bounds)) = self.cushion_spawn(hit) else {
-            return false;
+            self.use_failed = true;
+            return true;
         };
         // `getEntitiesOfClass(Cushion.class, spawnAABB).isEmpty()`.
         if self
@@ -269,7 +271,8 @@ impl Game<'_> {
             .iter()
             .any(|c| overlaps(aabb(c.bounds()), bounds))
         {
-            return false;
+            self.use_failed = true;
+            return true;
         }
         self.next_entity += 1;
         let id = self.next_entity;
@@ -377,32 +380,39 @@ impl Game<'_> {
             return false;
         }
         let id = self.cushions[i].id;
-        let occupied = self.riding == Some(id)
-            || self
-                .lan
-                .as_ref()
-                .is_some_and(|h| h.hub.guests.iter().any(|g| g.vehicle == Some(id)));
         // `Cushion.interact`: an occupied cushion (`isVehicle`) passes.
-        if occupied {
+        if self.seat_counts(id).0 != 0 {
             return false;
         }
-        // `Entity.startRiding`: a passenger first gets off what it rides
-        // (`stopRiding`), so a seated player moves to this cushion.
+        let used = self.held().cloned();
+        self.sit_on_cushion(id);
+        // `SUCCESS_SERVER`, or `CONSUME` when the player did not sit down.
+        self.entity_took_click(super::commands::Target::Cushion(id), used.as_ref());
+        true
+    }
+
+    /// `Entity.startRiding` on a free cushion, with its sound.
+    fn sit_on_cushion(&mut self, id: u32) {
+        // A passenger first gets off what it rides (`stopRiding`), so a seated player moves to
+        // this cushion.
         if !self.native_may_board(id) {
-            return true;
+            return;
         }
         self.stop_riding();
         // startRiding stops when stopRiding left the passenger seated (a mod
         // canceled the dismount).
         if self.riding.is_some() {
-            return true;
+            return;
         }
         // The hooks above had `&mut self`: find the cushion again by id.
         let Some(i) = self.cushions.iter().position(|c| c.id == id) else {
-            return true;
+            return;
         };
-        self.start_riding(id);
         let p = self.cushions[i].position;
+        self.riding = Some(id);
+        self.seat_acting_player(id);
+        // Inside `startRiding`, so a reward has run before the click counts. Nobody else is aboard.
+        self.trigger_player("minecraft:started_riding");
         self.audio.play(
             "minecraft:entity.cushion.sit",
             Some([p.x, p.y, p.z]),
@@ -410,7 +420,6 @@ impl Game<'_> {
             1.0,
         );
         self.swing_arm();
-        true
     }
 
     /// `BlockAttachedEntity.skipAttackInteraction`, then `Cushion.hurtServer`
@@ -501,7 +510,7 @@ impl Game<'_> {
             return;
         }
         let stack = c.item_stack_with_data();
-        self.spawn_item(stack, [p.x, p.y, p.z], [0.0; 3], 10);
+        self.spawn_item_own(stack, [p.x, p.y, p.z], 10);
     }
 
     /// `Player.hasInfiniteMaterials` of a hurt's cause: the mode of the body in

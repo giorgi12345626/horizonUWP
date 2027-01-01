@@ -7,6 +7,7 @@
 use super::Game;
 use super::commands::Target;
 use super::entity::{Entity as _, with_entity, with_entity_mut};
+use horizon_client::advancements::EntityView;
 use horizon_core::geometry::Vec3;
 use horizon_core::nbt::Tag;
 use horizon_protocol::packets::play::{self, Clientbound as C};
@@ -109,6 +110,14 @@ fn vehicle_id(t: Target) -> Option<u32> {
 #[path = "vehicle_teleport/teleport_cross_tests.rs"]
 mod teleport_cross_tests;
 
+/// What the clicked mob left behind when a reward function took it to another level.
+pub(super) struct LeftMob {
+    view: EntityView,
+    uuid: Option<[i32; 4]>,
+    /// The block under it if `/tp` took the mob itself and now lands it, until that happens.
+    landing: Option<Option<[i32; 3]>>,
+}
+
 impl Game<'_> {
     pub(super) fn cart_dismount_mob(
         &self,
@@ -134,12 +143,100 @@ impl Game<'_> {
         let (stand_width, stand_height, _) = rider.dims_in_pose(mod_api::Pose::Standing);
         let (position, standing) = horizon_gameplay::vehicle_teleport::cart_dismount(
             cart,
+            self.minecart_improvements(),
             stand_width,
             stand_height,
             |pos| self.block_collision_shape(pos),
             |bounds| self.can_dismount_to(bounds),
         );
         Some((position, standing.then_some(crate::pose::Pose::Standing)))
+    }
+
+    /// The mob that the click in progress is on, when it first leaves this level with `root`: where
+    /// it stood, off its vehicle and without riders, lead or items
+    /// (`Mob.removeAfterChangingDimensions`). A lead whose holder is not found yet stays
+    /// (`Leashable.dropLeash`).
+    fn keep_clicked_mob(&mut self, root: u32) {
+        let Some((id, None)) = self.clicked_mob else {
+            return;
+        };
+        if !self.passenger_tree(root).contains(&id) {
+            return;
+        }
+        let Some(mut mob) = self.mobs.iter().find(|m| m.id == id).cloned() else {
+            return;
+        };
+        mob.extra.mount = None;
+        mob.extra.passenger = false;
+        mob.extra.leash = None;
+        mob.extra.equipment = Default::default();
+        let view = self.removed_mob_entity(&mob);
+        mob.on_ground = true;
+        let landing = (id == root).then(|| {
+            let found = mob.supporting_query().and_then(|(area, from)| {
+                self.mob_world_base_without_teams(&[])
+                    .supporting_block(area, from)
+            });
+            if found.is_some() || mob.on_ground_no_blocks {
+                found
+            } else {
+                mob.supporting
+            }
+        });
+        let left = LeftMob {
+            view,
+            uuid: self.persist.uuid_of(id),
+            landing,
+        };
+        self.clicked_mob = Some((id, Some(Box::new(left))));
+    }
+
+    /// The end of `TeleportCommand.performTeleport` for a clicked mob it sent to another level: it
+    /// works on the entity that stayed behind (`tp_lands` in the same level).
+    pub(super) fn clicked_mob_lands(&mut self, t: Target) {
+        let Some((id, Some(left))) = &mut self.clicked_mob else {
+            return;
+        };
+        if t != Target::Mob(*id) {
+            return;
+        }
+        let Some(support) = left.landing.take() else {
+            return;
+        };
+        let view = &mut left.view;
+        if view.fall_flying {
+            return;
+        }
+        view.on_ground = true;
+        view.supporting_block = support;
+        if let Some(movement) = &mut view.movement {
+            movement.per_tick[1] = 0.0;
+        }
+        if let Some(Tag::Compound(tag)) = &mut view.nbt {
+            tag.insert("OnGround".into(), Tag::Byte(1));
+            if let Some(Tag::List(motion)) = tag.get_mut(&"Motion".into())
+                && let Some(y) = motion.get_mut(1)
+            {
+                *y = Tag::Double(0f64.to_bits());
+            }
+        }
+    }
+
+    /// The clicked mob that left, with the scores and the team that the scoreboard has for it now.
+    pub(super) fn left_mob_entity(&self, left: LeftMob) -> EntityView {
+        let mut view = left.view;
+        if let Some(uuid) = left.uuid {
+            let holder = horizon_client::save::uuid_text(uuid);
+            view.team = self
+                .score
+                .board
+                .players_team(&holder)
+                .map(|t| t.name.clone());
+            if view.scores.is_some() {
+                view.scores = Some(self.holder_scores(&holder));
+            }
+        }
+        view
     }
 
     /// `Entity.teleportCrossDimension` retains its ordered passenger list before
@@ -252,11 +349,20 @@ impl Game<'_> {
         motion: TeleportMotion,
     ) -> horizon_client::Result<Option<bool>> {
         if let Target::General(id) = target {
-            return Ok(Some(self.teleport_general_tree_across(
-                id,
-                destination,
-                at,
-            )?));
+            // The command source can be in a different level from the selected
+            // entity. Only a genuinely same-level request may fall through to
+            // placement; a refused transfer must never move the source row.
+            return self
+                .in_target_level(target, |game| {
+                    if game.dim == destination {
+                        return Ok(Some(false));
+                    }
+                    if !game.teleport_general_tree_across(id, destination, at)? {
+                        return Err("cannot change the level of a general passenger".into());
+                    }
+                    Ok(Some(true))
+                })
+                .unwrap_or_else(|| Err("general entity is no longer in its level".into()));
         }
         if let Some(moved) = self.teleport_lone_across(target, destination, at, rotation, motion)? {
             return Ok(Some(moved));
@@ -321,7 +427,12 @@ impl Game<'_> {
             // Open the destination before removing the entity.
             game.enter_level(destination)?;
             game.enter_level(source)?;
-            let cooldown = game.portals.entities.get(&id).map_or(0, |s| s.cooldown);
+            let cooldown = game
+                .portals
+                .level
+                .entities
+                .get(&id)
+                .map_or(0, |s| s.cooldown);
             let Some((mut tag, state)) = game.take_lone_traveller(id) else {
                 return Ok(Some(false));
             };
@@ -413,6 +524,7 @@ impl Game<'_> {
                 game.dismount_mob(root);
             }
             game.prepare_vehicle_transition(root);
+            game.keep_clicked_mob(root);
             let kept = match motion {
                 TeleportMotion::Keep => game.transition_motion(target),
                 TeleportMotion::KeepAxes(relative) => game
@@ -602,6 +714,8 @@ impl Game<'_> {
             if self.mob_object(id).is_none() {
                 // A rider that is not a mob: moved by its own kind's writer.
                 if let Some(target) = self.level_entity(id as i32)
+                    && (!matches!(target, Target::General(_))
+                        || self.native_vehicle_id(target) == Some(vehicle))
                     && let Some(at) = self.target_position(target)
                 {
                     let at = passenger_destination(old, new, Vec3::new(at[0], at[1], at[2]));
@@ -734,6 +848,8 @@ impl Game<'_> {
             [c.yaw, c.pitch]
         } else if let Some(m) = self.mob_object(id) {
             [m.yaw, m.head_pitch]
+        } else if let Some(row) = self.general_row(id) {
+            row.rotation
         } else {
             [0.0, 0.0]
         }
@@ -982,6 +1098,7 @@ impl Game<'_> {
                     if let Some(pitch) = pitch {
                         row.rotation[1] = pitch;
                     }
+                    row.previous_rotation = row.rotation;
                 }
             }
             Target::Painting(id) => {
@@ -1208,6 +1325,8 @@ mod tests {
             game.target_rotation(Target::Painting(painting)),
             [0.0, -45.0]
         );
+        // Facing 2 (north), as the save above has it (#28902).
+        assert_eq!(game.target_rotation(Target::Frame(frame)), [180.0, 0.0]);
         assert_eq!(game.target_rotation(Target::Dragon(dragon_id)), [90.0, 0.0]);
         // A relative turn under `at @s` keeps the turned angles, and the
         // rotation selector arguments match them.

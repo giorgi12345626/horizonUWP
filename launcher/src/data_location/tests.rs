@@ -1153,11 +1153,7 @@ fn a_missing_or_unreadable_location_is_reported_before_the_window_opens() {
         game: temp.0.join("unplugged/game"),
         build: temp.0.join("unplugged/build"),
     };
-    let pointer = serde_json::to_vec(&Location {
-        version: 1,
-        roots: roots.clone(),
-    })
-    .unwrap();
+    let pointer = serde_json::to_vec(&Location { version: 1, roots }).unwrap();
     fs::write(&bootstrap, &pointer).unwrap();
     let error = startup_error_at(&bootstrap).expect("a missing folder must reach the window");
     assert!(error.contains("is missing"), "{error}");
@@ -1417,7 +1413,7 @@ fn separate_build_is_staged_without_publishing_until_preparation_succeeds() {
     let moved = migrate(&f.source, &retry, &f.bootstrap, |_| {}).unwrap();
     f.migrated(&moved);
     let offline = moved.build.with_file_name("disconnected");
-    fs::rename(&moved.build, &offline).unwrap();
+    crate::native_mods::tests::move_fresh_folder(&moved.build, &offline);
     assert!(resolve_at(&f.bootstrap).unwrap_err().contains("missing"));
     fs::rename(offline, &moved.build).unwrap();
     assert_eq!(resolve_at(&f.bootstrap).unwrap(), Some(moved));

@@ -182,7 +182,7 @@ impl Game<'_> {
         true
     }
     fn hive_with_honey(&self, state: BlockStateId, level: i32) -> Option<BlockStateId> {
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry;
         let mut s = registry.state(state)?.clone();
         s.properties
             .insert("honey_level".to_owned(), level.to_string());
@@ -211,6 +211,11 @@ impl Game<'_> {
     /// emergency exit if fire is beside it (`BeehiveBlock.updateShape`).
     pub(super) fn tick_beehive(&mut self, key: (i32, i32, i32)) {
         let at = [key.0, key.1, key.2];
+        // Nobody to let out, and an empty hive draws no random for its hum.
+        if matches!(self.world.block_entities.get(&key), Some(BlockEntity::Beehive(h)) if h.bees.is_empty())
+        {
+            return;
+        }
         let Some((honey, facing)) = self.hive_state(at) else {
             return;
         };
@@ -352,8 +357,9 @@ impl Game<'_> {
             return Ok(false);
         }
         let state = self.world.block(pos[0], pos[1], pos[2]);
+        let name = &self.res.facts().get(state).name;
         if !matches!(
-            &*self.res.facts().get(state).name,
+            horizon_client::block_entity_types::factory_acts_as(name),
             "minecraft:beehive" | "minecraft:bee_nest"
         ) {
             return Ok(false);
@@ -379,6 +385,7 @@ impl Game<'_> {
                 "minecraft:harvest/beehive",
                 "minecraft:harvest/beehive",
                 Some(held),
+                pos.map(|c| f64::from(c) + 0.5),
             ) {
                 self.pop_resource(pos, stack);
             }

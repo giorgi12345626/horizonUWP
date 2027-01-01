@@ -1213,6 +1213,8 @@ impl Def {
         );
         Flags {
             aquatic_swimmer: aquatic,
+            // `#fall_damage_immune` as the game ships it, for resources without the tag file: the loaded
+            // tag decides.
             fall_immune: matches!(
                 s,
                 S::Chicken
@@ -1224,9 +1226,11 @@ impl Def {
                     | S::Blaze
                     | S::Phantom
                     | S::IronGolem
+                    | S::SnowGolem
+                    | S::CopperGolem
+                    | S::Shulker
                     | S::Cat
                     | S::Ocelot
-                    | S::Slime
                     | S::MagmaCube
                     | S::Wither
                     | S::Allay
@@ -1272,14 +1276,17 @@ impl Def {
             // WaterAnimal.handleAirSupply; Dolphin.handleAirSupply is empty.
             needs_water: (aquatic && s != S::Dolphin) || s == S::Nautilus,
             water_sensitive: matches!(s, S::Enderman | S::Blaze | S::SnowGolem | S::Strider),
+            // `Hoglin extends Animal`, though it is an `Enemy` too.
             animal: !matches!(s, S::Bat | S::SulfurCube | S::Mannequin)
-                && !self.hostile_class()
+                && (s == S::Hoglin || !self.hostile_class())
                 && !aquatic
                 && !matches!(
                     s,
                     S::Villager | S::WanderingTrader | S::IronGolem | S::SnowGolem | S::CopperGolem
                 ),
             not_allowed_in_peaceful: !super::spawn_rules::allowed_in_peaceful(s),
+            is_pushable: None,
+            skip_do_push: false,
         }
     }
     fn hostile_class(&self) -> bool {

@@ -16,22 +16,27 @@ impl Game<'_> {
     }
     /// `AbstractNautilus.usePlayerItem`: bucketed fish leave a water bucket.
     fn use_nautilus_food(&mut self, item: &str) {
-        let bucket = self.item_tagged("minecraft:nautilus_bucket_food", item);
-        self.consume_held();
-        if bucket && !self.creative {
-            let water = ItemStack::new("minecraft:water_bucket", 1);
-            if self.held().is_none() {
-                *self.held_mut() = Some(water);
-            } else if let Some(rest) = self.add_stack_to_inventory(water) {
-                let at = self.eye_position().unwrap_or([0.0; 3]);
-                self.spawn_item(rest, at, [0.0; 3], 40);
-            }
+        if !self.item_tagged("minecraft:nautilus_bucket_food", item) {
+            self.use_player_item();
+            return;
         }
+        self.fill_held(ItemStack::new("minecraft:water_bucket", 1));
     }
+    /// `LivingEntity.makeSound`, which draws the pitch from the nautilus's own
+    /// random before `Entity.playSound` finds it silent.
     fn nautilus_sound(&mut self, index: usize, sound: &str) {
-        let at = self.mobs[index].center();
-        self.audio
-            .play(&format!("minecraft:{sound}"), Some(at), 1.0, 1.0);
+        let m = &mut self.mobs[index];
+        let pitch = m.voice_pitch();
+        if !m.silent {
+            let feet = [m.position.x, m.position.y, m.position.z];
+            self.audio.play_on(
+                m.sound_source().index(),
+                &format!("minecraft:{sound}"),
+                Some(feet),
+                1.0,
+                pitch,
+            );
+        }
     }
     /// `AbstractNautilus.interact` (`super.interact` is `Mob.interact`): any
     /// click on a nautilus, used or not, makes it persistent before its own
@@ -62,15 +67,13 @@ impl Game<'_> {
             self.keys.held(Action::Sneak) || self.keys.raw(&winit::keyboard::KeyCode::ShiftRight);
         let tame = m.extra.tame;
         if m.is_baby() {
-            // Animal.mobInteract: food grows a baby up by a tenth.
-            if !food {
+            // Animal.mobInteract: food grows a baby up by a tenth, unless its age is locked.
+            if !food || !horizon_client::mobs::ai::can_age_up(m) {
                 return false;
             }
             let m = &mut self.mobs[index];
-            if !m.extra.age_locked {
-                let secs = ((-m.extra.age / 20) as f32 * 0.1) as i32;
-                horizon_client::mobs::ai::age_up(m, secs, true);
-            }
+            let secs = ((-m.extra.age / 20) as f32 * 0.1) as i32;
+            horizon_client::mobs::ai::age_up(m, secs, true);
             let sound = nautilus::eat_sound(m);
             self.use_nautilus_food(item);
             self.nautilus_sound(index, sound);
@@ -135,12 +138,21 @@ impl Game<'_> {
             let m = &mut self.mobs[index];
             if item == "minecraft:saddle" && tame && !m.extra.saddled() {
                 m.set_saddle(held.map(|s| ItemStack { count: 1, ..s }));
-                let sound = nautilus::saddle_sound(m);
-                self.nautilus_sound(index, sound);
+                horizon_client::mobs::finalize::guarantee_equipped_drop(
+                    m,
+                    horizon_items::equipment::SADDLE,
+                );
+                let id = m.id;
+                let feet = [m.position.x, m.position.y, m.position.z];
+                // LivingEntity.onEquipItem: a silent mob draws no seed.
+                if !m.silent {
+                    let sound = format!("minecraft:{}", nautilus::saddle_sound(m));
+                    let (seed, source) = (m.random.next_long(), m.sound_source().index());
+                    self.audio
+                        .play_seeded(&sound, Some(feet), 1.0, 1.0, seed, Some(source));
+                }
                 self.consume_held_for_transfer();
-                let id = self.mobs[index].id;
-                let pos = self.mobs[index].position;
-                self.mob_equip_event(id, [pos.x, pos.y, pos.z], true);
+                self.mob_equip_event(id, feet, true);
                 return true;
             }
             let m = &self.mobs[index];
@@ -160,7 +172,8 @@ impl Game<'_> {
             let id = self.mobs[index].id;
             let species = self.mobs[index].species();
             if self.mount_passenger_count(id) >= Self::mount_capacity(species) {
-                return false;
+                // `SUCCESS` even when `startRiding` finds no seat.
+                return true;
             }
             if !self.native_may_board(id) {
                 return true;

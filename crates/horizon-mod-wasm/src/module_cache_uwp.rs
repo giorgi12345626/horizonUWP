@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::{STALE_TEMPORARY, current_entry, is_cache_artifact, temporary_name};
 
-pub(super) struct Folder {
+pub(crate) struct Folder {
     root: PathBuf,
 }
 
@@ -106,6 +106,45 @@ impl Folder {
         if let Ok(path) = self.entry_path(name) {
             let _ = fs::remove_file(path);
         }
+    }
+
+    pub(crate) fn create(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        let path = self.entry_path(name)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        if let Err(err) = file.write_all(bytes) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove(&self, name: &OsStr) -> io::Result<()> {
+        let path = self.entry_path(name)?;
+        fs::remove_file(path)
+    }
+
+    pub(crate) fn trusted_entry(&self, name: &OsStr) -> io::Result<fs::File> {
+        let path = self.entry_path(name)?;
+        fs::File::open(path)
+    }
+
+    pub(crate) fn remove_temporaries(&self, prefix: &str) -> io::Result<()> {
+        for entry in fs::read_dir(&self.root)? {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let name = entry.file_name();
+            let lossy = name.to_string_lossy();
+            if lossy.starts_with(prefix) && lossy.ends_with(".tmp") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn write(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {

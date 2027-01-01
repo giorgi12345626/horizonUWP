@@ -1,30 +1,66 @@
 //! Start a Windows child with its entire process tree owned by one job.
 
 use std::io;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
+
+#[cfg(target_abi = "uwp")]
+pub struct ProcessJob;
+
+#[cfg(target_abi = "uwp")]
+impl ProcessJob {
+    pub fn spawn(_command: Command) -> io::Result<(Child, Self)> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "ProcessJob is unavailable in UWP AppContainer",
+        ))
+    }
+
+    pub fn spawn_background(_command: Command) -> io::Result<(Child, Self)> {
+        Self::spawn(_command)
+    }
+}
+
+#[cfg(not(target_abi = "uwp"))]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+#[cfg(not(target_abi = "uwp"))]
+use std::os::windows::process::CommandExt;
+#[cfg(not(target_abi = "uwp"))]
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+#[cfg(not(target_abi = "uwp"))]
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
+#[cfg(not(target_abi = "uwp"))]
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
+#[cfg(not(target_abi = "uwp"))]
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+    BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread,
+    THREAD_SUSPEND_RESUME,
 };
 
 /// Owns a non-inheritable job handle. Dropping it terminates every process in the job.
+#[cfg(not(target_abi = "uwp"))]
 pub struct ProcessJob(OwnedHandle);
 
+#[cfg(not(target_abi = "uwp"))]
 impl ProcessJob {
     /// Start the child suspended so it cannot start helpers before joining the job.
-    pub fn spawn(mut command: Command) -> io::Result<(Child, Self)> {
+    pub fn spawn(command: Command) -> io::Result<(Child, Self)> {
+        Self::spawn_with_priority(command, 0)
+    }
+
+    /// Like spawn, but leave foreground work ahead of this background task.
+    pub fn spawn_background(command: Command) -> io::Result<(Child, Self)> {
+        Self::spawn_with_priority(command, BELOW_NORMAL_PRIORITY_CLASS)
+    }
+
+    fn spawn_with_priority(mut command: Command, priority: u32) -> io::Result<(Child, Self)> {
         let job = Self::new()?;
-        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED | priority);
         let mut child = command.spawn()?;
         let started = job.assign(&child).and_then(|()| resume(child.id()));
         if let Err(err) = started {
@@ -71,6 +107,7 @@ impl ProcessJob {
     }
 }
 
+#[cfg(not(target_abi = "uwp"))]
 fn resume(pid: u32) -> io::Result<()> {
     // Command retains the process handle but closes the initial thread handle.
     // SAFETY: a thread snapshot accepts zero for the process ID.

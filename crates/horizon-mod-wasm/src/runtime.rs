@@ -15,7 +15,7 @@ mod threads_tests;
 use crate::{
     Refusal,
     boundary::{Cx, Frame, serve},
-    link::{Group, Member},
+    link::{Group, Layout, Member},
 };
 use mod_api::{
     HookId,
@@ -282,16 +282,23 @@ struct EpochState {
     stopped: bool,
     engines: Vec<wasmtime::EngineWeak>,
     active_calls: usize,
+    /// Whether the ticker waits for [`EpochTicker::enter`] to wake it.
+    parked: bool,
     #[cfg(test)]
     ticks: u64,
 }
 
-/// Shared epoch ticker for all Wasm engines: parks idle on a condvar while no guest call is
-/// running, and ticks every 1 ms only while at least one [`EpochCallGuard`] is live.
+/// Shared epoch ticker for all Wasm engines: ticks every 1 ms, only while at least one
+/// [`EpochCallGuard`] is live, and parks on a condvar once none was for [`IDLE_TICKS`]. Calls come
+/// by the hundred per tick and frame and last microseconds: waking the ticker at the start and end
+/// of each cost more than many of the calls.
 struct EpochTicker {
     state: Mutex<EpochState>,
     wake: Condvar,
 }
+
+/// How many 1 ms rounds without a guest call the ticker stays up for before it parks.
+const IDLE_TICKS: u32 = 50;
 
 static EPOCH_TICKER: EpochTicker = EpochTicker::new();
 
@@ -304,6 +311,7 @@ impl EpochTicker {
                 stopped: false,
                 engines: Vec::new(),
                 active_calls: 0,
+                parked: false,
                 #[cfg(test)]
                 ticks: 0,
             }),
@@ -326,13 +334,23 @@ impl EpochTicker {
 
     fn run(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle = 0;
         loop {
-            while state.active_calls == 0 {
-                #[cfg(test)]
-                if state.stopped {
-                    return;
+            if state.active_calls > 0 {
+                idle = 0;
+            } else if idle < IDLE_TICKS {
+                idle += 1;
+            } else {
+                state.parked = true;
+                while state.active_calls == 0 {
+                    #[cfg(test)]
+                    if state.stopped {
+                        return;
+                    }
+                    state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
                 }
-                state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+                state.parked = false;
+                idle = 0;
             }
             let deadline = Instant::now() + Duration::from_millis(1);
             while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
@@ -343,14 +361,11 @@ impl EpochTicker {
                 if remaining.is_zero() {
                     break;
                 }
-                let (next, wait_result) = self
+                state = self
                     .wake
                     .wait_timeout(state, remaining)
-                    .unwrap_or_else(|e| e.into_inner());
-                state = next;
-                if state.active_calls == 0 || wait_result.timed_out() {
-                    break;
-                }
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
             }
             #[cfg(test)]
             if state.stopped {
@@ -376,7 +391,7 @@ impl EpochTicker {
     fn enter(&self) -> EpochCallGuard<'_> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active_calls += 1;
-        if state.active_calls == 1 {
+        if state.parked {
             self.wake.notify_one();
         }
         EpochCallGuard { ticker: self }
@@ -403,9 +418,6 @@ impl Drop for EpochCallGuard<'_> {
     fn drop(&mut self) {
         let mut state = self.ticker.state.lock().unwrap_or_else(|e| e.into_inner());
         state.active_calls -= 1;
-        if state.active_calls == 0 {
-            self.ticker.wake.notify_one();
-        }
     }
 }
 
@@ -470,6 +482,25 @@ static OUTSIDE_GUEST: std::sync::LazyLock<mod_api::PayloadBusy> =
         thread: Arc::from("<unknown thread>"),
         held_millis: 0,
     });
+
+/// Waits a moment for another thread's call to leave a group; `since` is when the wait began.
+/// The server's tick and the frame share a mod's group and most calls last microseconds, so a
+/// sleep of a whole millisecond, once per contended call, stretched both many times over. Only a
+/// call that turns out long is slept on.
+fn await_turn(since: Instant) {
+    let waited = since.elapsed();
+    if waited < Duration::from_micros(20) {
+        for _ in 0..32 {
+            std::hint::spin_loop();
+        }
+    } else if waited < Duration::from_micros(200) {
+        std::thread::yield_now();
+    } else if waited < Duration::from_millis(5) {
+        std::thread::sleep(Duration::from_micros(100));
+    } else {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
 
 struct Running {
     group: Mutex<Group<State>>,
@@ -719,6 +750,16 @@ pub struct WasmMod {
     hook: TypedFunc<u32, u64>,
     pub subscribed: &'static [Option<HookId>],
     pub(crate) listeners: &'static [mod_api::Listener],
+    resources: ModuleResources,
+}
+
+#[derive(Clone)]
+struct ModuleResources {
+    /// Load-time subscription metadata for this member, shared with its proxies.
+    client_packets: Option<Arc<[String]>>,
+    /// Also available to a proxy before it borrows the group's store so it
+    /// can lend only the host that this revision received.
+    revision: u32,
     released: Arc<Releases<Id>>,
     prepared_releases: Arc<Releases<(u32, u32)>>,
     prepared: Arc<Mutex<crate::prepared::Slots>>,
@@ -730,6 +771,13 @@ pub struct WasmMod {
     /// The mod's exports the game has since changed: never called.
     changed: Arc<ChangedExports>,
 }
+
+impl ModuleResources {
+    fn slots(&self) -> std::sync::MutexGuard<'_, crate::prepared::Slots> {
+        self.prepared.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// The exports of a mod built against an earlier API that the game has since changed.
 #[derive(Default)]
 struct ChangedExports {
@@ -745,17 +793,15 @@ pub(crate) struct WeakWasmMod {
     hook: TypedFunc<u32, u64>,
     subscribed: &'static [Option<HookId>],
     pub(crate) listeners: &'static [mod_api::Listener],
-    released: Arc<Releases<Id>>,
-    prepared_releases: Arc<Releases<(u32, u32)>>,
-    prepared: Arc<Mutex<crate::prepared::Slots>>,
-    prepared_entries: Arc<std::collections::HashMap<u32, TypedFunc<(), u64>>>,
-    subscriptions: Arc<Mutex<std::collections::HashMap<(Id, u32), &'static [Option<HookId>]>>>,
-    missing: Arc<[u32]>,
-    changed: Arc<ChangedExports>,
+    resources: ModuleResources,
 }
 impl WeakWasmMod {
+    pub(crate) fn wire_revision(&self) -> u32 {
+        self.resources.revision
+    }
+
     pub(crate) fn equip_instance(&self) -> usize {
-        Arc::as_ptr(&self.prepared) as usize
+        Arc::as_ptr(&self.resources.prepared) as usize
     }
     pub(crate) fn prepare(&self, bytes: &[u8]) -> Option<(u32, u32)> {
         if self
@@ -766,18 +812,14 @@ impl WeakWasmMod {
             note("its group has stopped or was unloaded".into());
             return None;
         }
-        if self.prepared_entries.len() != 3 {
+        if self.resources.prepared_entries.len() != 3 {
             note(
                 "can_equip requires prepare_can_equip, ask_can_equip and release_can_equip exports"
                     .into(),
             );
             return None;
         }
-        let token = self
-            .prepared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .prepare()?;
+        let token = self.resources.slots().prepare()?;
         struct Pending<'a> {
             module: &'a WeakWasmMod,
             token: (u32, u32),
@@ -818,7 +860,7 @@ impl WeakWasmMod {
             Ok(CallOutcome::Answered(())) => {}
             Err(_) => {
                 // The guest never received the preparation.
-                let mut slots = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
+                let mut slots = self.resources.slots();
                 slots.release(token.0, token.1);
                 slots.finish_release(token.0);
                 pending.committed = true;
@@ -833,18 +875,10 @@ impl WeakWasmMod {
         self.running
             .upgrade()
             .is_some_and(|r| !r.poisoned.load(Ordering::Relaxed))
-            && self
-                .prepared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .check(slot, generation)
+            && self.resources.slots().check(slot, generation)
     }
     pub(crate) fn release(&self, slot: u32, generation: u32) {
-        let released = self
-            .prepared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .release(slot, generation);
+        let released = self.resources.slots().release(slot, generation);
         if !released {
             return;
         }
@@ -866,8 +900,8 @@ impl WeakWasmMod {
             },
             |r| r.take::<()>(),
         ) {
-            Ok(CallOutcome::Answered(())) => module.finish_prepared_release(slot),
-            Err(_) => self.prepared_releases.push((slot, generation)),
+            Ok(CallOutcome::Answered(())) => module.resources.slots().finish_release(slot),
+            Err(_) => self.resources.prepared_releases.push((slot, generation)),
             Ok(CallOutcome::Failed(_) | CallOutcome::Undecodable(_)) => module.disable(),
         }
     }
@@ -914,13 +948,7 @@ impl WeakWasmMod {
             hook: self.hook.clone(),
             subscribed: self.subscribed,
             listeners: self.listeners,
-            released: self.released.clone(),
-            prepared_releases: self.prepared_releases.clone(),
-            prepared: self.prepared.clone(),
-            prepared_entries: self.prepared_entries.clone(),
-            subscriptions: self.subscriptions.clone(),
-            missing: self.missing.clone(),
-            changed: self.changed.clone(),
+            resources: self.resources.clone(),
         })
     }
 }
@@ -948,6 +976,7 @@ impl WasmHandler {
     pub fn subscriptions(&self, owner: &'static str, export_id: u32) -> &'static [Option<HookId>] {
         if let Some(value) = self
             .module
+            .resources
             .subscriptions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -974,8 +1003,10 @@ impl WasmHandler {
             note(call);
             return &[];
         }
-        let value = crate::boundary::subscriptions_of(owner, names);
+        let value =
+            crate::published_hooks::subscriptions(owner, names, self.module.wire_revision());
         self.module
+            .resources
             .subscriptions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -986,11 +1017,12 @@ impl WasmHandler {
 impl Drop for WasmHandler {
     fn drop(&mut self) {
         self.module
+            .resources
             .subscriptions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(id, _), _| *id != self.index);
-        self.module.released.push(self.index);
+        self.module.resources.released.push(self.index);
     }
 }
 
@@ -1203,6 +1235,18 @@ fn host_reply(mut caller: Caller<'_, State>, ptr: u32) -> wasmtime::Result<()> {
 }
 
 impl WasmMod {
+    pub(crate) fn wire_revision(&self) -> u32 {
+        self.resources.revision
+    }
+
+    pub(crate) fn selected_client_packets(&self) -> Option<&[String]> {
+        self.resources.client_packets.as_deref()
+    }
+
+    pub(crate) fn set_client_packets(&mut self, packets: Option<Arc<[String]>>) {
+        self.resources.client_packets = packets;
+    }
+
     pub(crate) fn check_prepared_hooks(&self, hooks: &[Option<HookId>]) -> Result<(), String> {
         // Asking a handler for its subscriptions can stop the mod (`refuse_changed`).
         if self.is_stopped() {
@@ -1218,7 +1262,7 @@ impl WasmMod {
                 continue;
             }
             for (name, id) in entries {
-                if !self.prepared_entries.contains_key(id) {
+                if !self.resources.prepared_entries.contains_key(id) {
                     return Err(format!(
                         "{hook} requires prepared wasm export {name}; no fallback is available"
                     ));
@@ -1235,13 +1279,7 @@ impl WasmMod {
             hook: self.hook.clone(),
             subscribed: self.subscribed,
             listeners: self.listeners,
-            released: self.released.clone(),
-            prepared_releases: self.prepared_releases.clone(),
-            prepared: self.prepared.clone(),
-            prepared_entries: self.prepared_entries.clone(),
-            subscriptions: self.subscriptions.clone(),
-            missing: self.missing.clone(),
-            changed: self.changed.clone(),
+            resources: self.resources.clone(),
         }
     }
     /// Why the game does not call export `id`, which it changed since the mod was built. A trait
@@ -1268,7 +1306,7 @@ impl WasmMod {
         names
             .iter()
             .map(|name| format!("{owner}::{name}"))
-            .find(|key| self.changed.keys.contains(key))
+            .find(|key| self.resources.changed.keys.contains(key))
     }
     /// Stops the mod when a handler of its subscribes to a method the game has changed, and says
     /// which: skipping the method instead would run the rest of the handler without it.
@@ -1307,31 +1345,21 @@ impl WasmMod {
         members: &[Member<'_>],
         cache: Option<&crate::module_cache::ModuleCache>,
     ) -> Result<Vec<Self>, Refusal> {
-        Self::instantiate_using(engine, memory_mib, members, cache, None)
+        let layouts = Layout::read_together(engine, members, cache)
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .map_err(Refusal::from_link)?;
+        Self::instantiate_using(engine, memory_mib, members, layouts, None)
     }
 
-    /// Links `members` into one group. `uses` names every call their sources use
+    /// Links `members`, read as `layouts`, into one group. `uses` names every call their sources use
     /// ([`crate::calls::check`]); without it any changed call refuses them.
-    #[cfg_attr(not(any(test, feature = "runtime-fixture")), allow(dead_code))]
     pub(crate) fn instantiate_using(
         engine: &Engine,
         memory_mib: u32,
         members: &[Member<'_>],
-        cache: Option<&crate::module_cache::ModuleCache>,
+        layouts: Vec<Layout>,
         uses: Option<&horizon_mod_package::manifest::UsedCalls>,
-    ) -> Result<Vec<Self>, Refusal> {
-        Self::instantiate_using_with_std(engine, memory_mib, members, cache, uses, None)
-    }
-
-    /// Like [`Self::instantiate_using`], reusing a cached `libstd.so` [`crate::link::Layout`]
-    /// across groups in one load pass.
-    pub(crate) fn instantiate_using_with_std(
-        engine: &Engine,
-        memory_mib: u32,
-        members: &[Member<'_>],
-        cache: Option<&crate::module_cache::ModuleCache>,
-        uses: Option<&horizon_mod_package::manifest::UsedCalls>,
-        prepared_std: Option<&mut Option<crate::link::Layout>>,
     ) -> Result<Vec<Self>, Refusal> {
         horizon_guest_stack::check_current().map_err(|error| Refusal::Runtime(error.into()))?;
         std::sync::LazyLock::force(&EXPORT_NAMES);
@@ -1441,9 +1469,8 @@ impl WasmMod {
                 }
             }
         };
-        let mut group =
-            Group::link_cached_with_std(store, members, cache, prepared_std, compiled, resolve)
-                .map_err(|error| denied.take().unwrap_or_else(|| Refusal::from_link(error)))?;
+        let mut group = Group::link_read_with(store, members, layouts, compiled, resolve)
+            .map_err(|error| denied.take().unwrap_or_else(|| Refusal::from_link(error)))?;
         let _epoch_guard = epoch_guard;
         group.store.data_mut().memory = Some(group.memory);
         let mut exports = Vec::new();
@@ -1464,7 +1491,7 @@ impl WasmMod {
                 .map_err(load)?
                 .call(&mut group.store, ())
                 .map_err(load)?;
-            let hashing = crate::calls::of_core(layout).ok_or(Refusal::Layout {
+            let (hashing, newest) = crate::calls::of_core(layout).ok_or(Refusal::Layout {
                 built: layout,
                 game: *mod_api::wire::LAYOUT,
             })?;
@@ -1477,7 +1504,7 @@ impl WasmMod {
             let mut table = calls_of(&mut group.store, group.memory, &input, &hook)
                 .map_err(|e| Refusal::Runtime(format!("{name}: its calls: {e:#}")))?;
             table.sort();
-            let (revision, game) = hashing.revision_of(&table);
+            let (revision, game) = hashing.revision_of(&table, newest);
             group.store.data_mut().revision = revision;
             let older = crate::calls::check(game, &table, &calls, &unlinked, uses)?;
             for call in &older.stale {
@@ -1503,6 +1530,7 @@ impl WasmMod {
             }
             exports.push((name, input, hook, Arc::new(prepared_entries), older));
         }
+        let revision = group.store.data().revision;
         let lending = group.store.data().lending.clone();
         let running = Arc::new(Running {
             lending,
@@ -1526,16 +1554,20 @@ impl WasmMod {
                 hook,
                 subscribed: &[],
                 listeners: &[],
-                released: Arc::default(),
-                prepared_releases: Arc::default(),
-                prepared: Arc::default(),
-                prepared_entries,
-                subscriptions: Arc::default(),
-                missing: older.missing.into(),
-                changed: Arc::new(ChangedExports {
-                    ids: older.changed,
-                    keys: older.changed_keys,
-                }),
+                resources: ModuleResources {
+                    client_packets: None,
+                    revision,
+                    released: Arc::default(),
+                    prepared_releases: Arc::default(),
+                    prepared: Arc::default(),
+                    prepared_entries,
+                    subscriptions: Arc::default(),
+                    missing: older.missing.into(),
+                    changed: Arc::new(ChangedExports {
+                        ids: older.changed,
+                        keys: older.changed_keys,
+                    }),
+                },
             })
             .collect())
     }
@@ -1614,7 +1646,7 @@ impl WasmMod {
             note(why.clone());
             return Ok(CallOutcome::Failed(why));
         }
-        if self.changed.ids.binary_search(&id).is_ok() {
+        if self.resources.changed.ids.binary_search(&id).is_ok() {
             return Ok(CallOutcome::Failed(self.changed_export(id)));
         }
         let key = Arc::as_ptr(&self.running) as usize;
@@ -1625,6 +1657,7 @@ impl WasmMod {
         if resumed.is_none() {
             // Start the busy timeout on contention, not on the uncontended hot path.
             let mut start: Option<Instant> = None;
+            let mut contended: Option<Instant> = None;
             loop {
                 // Publish the holder under the same mutex used by contention snapshots.
                 // This closes the gap between taking the group and naming its current call.
@@ -1682,7 +1715,7 @@ impl WasmMod {
                     break;
                 }
                 drop(holder);
-                std::thread::sleep(Duration::from_millis(1));
+                await_turn(*contended.get_or_insert_with(Instant::now));
             }
         }
         // Deferred releases run only on a top-level call: a resumed nested call is still
@@ -1762,7 +1795,7 @@ impl WasmMod {
         let epoch_guard = EPOCH_TICKER.enter();
         let result = (|| -> Result<R, CallError> {
             if top {
-                for (slot, generation) in self.prepared_releases.take() {
+                for (slot, generation) in self.resources.prepared_releases.take() {
                     w.clear();
                     w.put(&slot);
                     w.put(&generation);
@@ -1778,13 +1811,13 @@ impl WasmMod {
                                 .context("deferred prepared release"),
                         ));
                     }
-                    self.finish_prepared_release(slot);
+                    self.resources.slots().finish_release(slot);
                 }
             }
             // Deferred releases have the same empty frame as a direct release.
             let frame = frame.for_revision(store.data().revision);
             *store.data_mut().cx.frames.last_mut().unwrap() = frame;
-            let released = self.released.take();
+            let released = self.resources.released.take();
             if !released.is_empty() {
                 w.clear();
                 w.put(&released);
@@ -1798,7 +1831,11 @@ impl WasmMod {
                 w.put(&handler);
             }
             args(&mut w);
-            if let Some(what) = w.take_left_out() {
+            // A call that can't be encoded never reaches the mod, so it gets no list at all.
+            let dropped = w.take_left_out();
+            if let Some(what) = dropped
+                && w.error().is_none()
+            {
                 left_out(store.data_mut(), &self.id, what);
             }
             self.invoke(&mut store, id, &w, &mut output)?;
@@ -1828,14 +1865,25 @@ impl WasmMod {
             }
             _ => None,
         };
-        // An export added after the mod was built: the mod has none, which is no failure.
-        let absent =
-            matches!(result, Err(CallError::Refused(_))) && self.missing.binary_search(&id).is_ok();
-        if absent {
+        // An export added after the mod was built: the mod has none. An argument holding a case
+        // added after it was built (`WireError::Newer`): the mod can't be told of this call,
+        // which never reaches it. Neither is a failure.
+        let skipped = match &result {
+            Err(CallError::Refused(_)) if self.resources.missing.binary_search(&id).is_ok() => {
+                Some(format!("{} was built before export {id}", self.id))
+            }
+            Err(CallError::Refused(error)) => match error.downcast_ref::<WireError>() {
+                Some(newer @ WireError::Newer(_)) => {
+                    Some(format!("{} hook {id}: {newer}", self.id))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(why) = skipped {
             drop(panic_stop);
             drop(resources);
             drop(scope);
-            let why = format!("{} was built before export {id}", self.id);
             note(why.clone());
             return Ok(CallOutcome::Failed(why));
         }
@@ -1886,12 +1934,6 @@ impl WasmMod {
             }
         }
     }
-    fn finish_prepared_release(&self, slot: u32) {
-        self.prepared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .finish_release(slot);
-    }
 
     fn invoke(
         &self,
@@ -1917,7 +1959,7 @@ impl WasmMod {
             .map_err(|e| CallError::Fault(e.into()))?;
         #[cfg(feature = "test-copy-probe")]
         crate::copy_probe::record(true, input.bytes().len());
-        let result = if let Some(entry) = self.prepared_entries.get(&id) {
+        let result = if let Some(entry) = self.resources.prepared_entries.get(&id) {
             entry.call(&mut *store, ()).map_err(CallError::Fault)?
         } else {
             self.hook.call(&mut *store, id).map_err(CallError::Fault)?

@@ -70,10 +70,15 @@ fn only_an_abstract_horse_is_steered_by_its_saddled_player_rider() {
         (Species::Villager, false),
     ] {
         let mut m = horse(species);
-        m.rider = Some(Rider::default());
+        m.rider = Some(Rider {
+            client: true,
+            steer: true, // The equipped saddle allows this species.
+            ..Rider::default()
+        });
         assert!(!controlled(&m), "{species:?} unsaddled");
         m.extra.set_saddled(true);
         assert_eq!(controlled(&m), expected, "{species:?} saddled");
+        assert_eq!(moved_by_client(&m), expected, "{species:?} rider's client");
     }
 }
 
@@ -676,4 +681,28 @@ fn zombie_horse() -> Mob {
     m.position = Vec3::new(0.5, 1.0, 0.5);
     m.on_ground = true;
     m
+}
+
+/// `ItemBasedSteering.boost` draws `nextIntBetweenInclusive(140, 700)`: the totals are
+/// what vanilla 26.4.1's `LegacyRandomSource` answers for these seeds, both ends included.
+#[test]
+fn a_steering_boost_lasts_as_long_as_vanillas() {
+    use horizon_core::random::{EntityRandom, LegacyRandom};
+    for (seed, total) in [(0, 668), (1, 155), (2, 570), (626, 140), (74, 700)] {
+        let mut pig = horse(Species::Pig);
+        pig.random = EntityRandom::own(LegacyRandom::new(seed));
+        assert!(
+            boost(&mut pig),
+            "seed {seed}: a resting pig takes the boost"
+        );
+        assert_eq!(pig.extra.counter2, total, "seed {seed}");
+        assert!(
+            !boost(&mut pig),
+            "seed {seed}: a boosting pig refuses another"
+        );
+        assert_eq!(
+            pig.extra.counter2, total,
+            "seed {seed}: the first boost stands"
+        );
+    }
 }

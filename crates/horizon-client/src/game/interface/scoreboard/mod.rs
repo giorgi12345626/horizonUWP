@@ -101,15 +101,27 @@ impl EntityHolderCache {
 #[derive(Default)]
 pub(super) struct ScoreState {
     pub board: Scoreboard,
+    /// Last received world assignment under a temporary presentation. Keep only the identity:
+    /// removing the original objective or replacing the connection cannot revive it by name.
+    covered_slots: std::collections::BTreeMap<String, u64>,
     /// `/data ... storage`.
     pub storage: horizon_client::command_storage::CommandStorage,
     pub stopwatches: horizon_client::stopwatches::Stopwatches,
     loaded: bool,
     recorded: Recorded,
     entity_holders: EntityHolderCache,
+    /// The displayed sidebar's draws, rebuilt only when its inputs change.
+    sidebar_cache: std::cell::RefCell<hud_overlays::SidebarCache>,
 }
 
+#[path = "client_snapshot.rs"]
+mod client_snapshot;
+
 impl ScoreState {
+    pub(in crate::game) fn clear_sidebar_cache(&self) {
+        self.sidebar_cache.take();
+    }
+
     pub(in crate::game) fn entity_holder_uuids(&mut self) -> &HashSet<[i32; 4]> {
         self.entity_holders.uuids(&self.board)
     }
@@ -215,6 +227,7 @@ impl Game<'_> {
         if let Some(root) = save::read_saved_dat(&self.scoreboard_path())
             && let Some(data) = root.get("data")
         {
+            self.score.clear_sidebar_cache();
             self.score.board = Scoreboard::unpack(data);
         }
         self.score.storage =
@@ -241,13 +254,13 @@ impl Game<'_> {
     ) {
         self.score.loaded = true;
         if let Some(b) = board
-            && self.score.board != *b
+            && !self.score.board.same_snapshot(b)
         {
             self.score.board.clone_from(b);
             self.sync_hub_teams();
         }
         if let Some(s) = storage
-            && !self.score.storage.same_contents(s)
+            && !self.score.storage.same_snapshot(s)
         {
             self.score.storage.clone_from(s);
         }
@@ -386,7 +399,7 @@ impl Game<'_> {
     }
     /// The saved compound an entity's components and command tags are read
     /// from (`Entity.saveWithoutId`); `None` without one.
-    fn saved_entity(&self, t: Target) -> Option<&Tag> {
+    pub(super) fn saved_entity(&self, t: Target) -> Option<&Tag> {
         match t {
             Target::Mob(id)
             | Target::Item(id)
@@ -530,7 +543,13 @@ impl Game<'_> {
                         horizon_client::advancements::FactsAsked::default(),
                         |all, json| all.or(horizon_client::advancements::facts_asked_in(json)),
                     );
-                let view = self.entity_view_asking(t, asked);
+                let nbt_asked = (s.predicates.iter())
+                    .filter_map(|(id, _)| self.fns.store.predicates.get(id))
+                    .any(horizon_client::advancements::nbt_asked_in);
+                let mut view = self.entity_view_asking(t, asked);
+                if nbt_asked {
+                    view.nbt = self.command_target_nbt(t);
+                }
                 let origin = self.target_position(t).unwrap_or_default();
                 for (id, negated) in &s.predicates {
                     // EntitySelectorOptions rejects a missing registry entry
@@ -763,6 +782,14 @@ impl Game<'_> {
             self.mobs.iter().find(|m| m.id == id).and_then(tame_owner)
         })
     }
+    /// [`mob_team`](Self::mob_team) of an armor stand, which is never tamed: no search of the
+    /// mobs for its owner, which each named stand would pay every frame.
+    pub(super) fn stand_team(&self, id: u32) -> Option<&sb::Team> {
+        if self.score.board.teams.is_empty() {
+            return None;
+        }
+        self.team_with_owner(id, || None)
+    }
     /// [`mob_team`](Self::mob_team) of a mob at hand, without looking it up.
     pub(super) fn mob_team_of(&self, m: &horizon_client::mobs::Mob) -> Option<&sb::Team> {
         if self.score.board.teams.is_empty() {
@@ -870,8 +897,13 @@ impl Game<'_> {
             _ => uuid_text(root),
         })
     }
+    /// The acting player's team: a server's client is in it by its profile name.
     pub(super) fn player_team(&self) -> Option<&sb::Team> {
-        self.score.board.players_team(self.acting_player_name())
+        let name = match &self.remote {
+            Some(r) => r.profile_name.as_str(),
+            None => self.acting_player_name(),
+        };
+        self.score.board.players_team(name)
     }
     /// The teams of the player and of the mobs on one (empty without teams).
     pub(super) fn mob_teams(&self) -> horizon_client::mobs::Teams<'_> {
@@ -894,15 +926,11 @@ impl Game<'_> {
             .filter_map(|m| Some((m.id, tame_owner(m)?)))
             .collect();
         // A mob is on a team through its own name (a holder of the team) or, tamed, through its
-        // owner's. Its name is its UUID's text (or a remote player's name), so the holders that
-        // are such texts are read once, and an entity none of them names, with no tame owner,
-        // has no team: the answer `team_with_owner` gives, without formatting its name.
-        let members: Vec<&str> = self.score.board.team_members().collect();
-        let uuids: horizon_client::fast_hash::FxHashSet<[i32; 4]> = members
-            .iter()
-            .filter_map(|m| uuid_from_text(m).filter(|u| uuid_text(*u) == *m))
-            .collect();
-        let names: horizon_client::fast_hash::FxHashSet<&str> = members.into_iter().collect();
+        // owner's. Its name is its UUID's text (or a remote player's name), and the board knows
+        // the holders that are such texts, so an entity none of them names, with no tame owner,
+        // has no team: the answer `team_with_owner` gives, without formatting its name. Nothing
+        // here reads every holder: servers put tens of thousands on teams.
+        let board = &self.score.board;
         horizon_client::mobs::Teams {
             player: self.player_team(),
             mobs: self
@@ -912,12 +940,12 @@ impl Game<'_> {
                 .filter_map(|id| {
                     if !tame_owners.contains_key(id) {
                         let own = match self.remote_player_name(*id) {
-                            Some(name) => names.contains(name),
+                            Some(name) => board.players_team(name).is_some(),
                             None => self
                                 .persist
                                 .uuids
                                 .get(id)
-                                .is_some_and(|u| uuids.contains(u)),
+                                .is_some_and(|u| board.uuid_on_team(u)),
                         };
                         if !own {
                             return None;
@@ -926,6 +954,10 @@ impl Game<'_> {
                     let owner = || tame_owners.get(id).copied();
                     Some((*id, self.team_with_owner(*id, owner)?))
                 })
+                .chain(self.command_players().filter_map(|guest| {
+                    let id = u32::try_from(guest.entity_id).ok()?;
+                    Some((id, self.score.board.players_team(&guest.name)?))
+                }))
                 .collect(),
         }
     }
@@ -1041,13 +1073,8 @@ impl Game<'_> {
         if board.display.is_empty() {
             return None;
         }
-        // A server's client is in its team by its profile name.
-        let name = self
-            .remote
-            .as_ref()
-            .map_or(PLAYER_NAME, |r| r.profile_name.as_str());
-        let team_slot = board
-            .players_team(name)
+        let team_slot = self
+            .player_team()
             .and_then(|t| t.color.as_ref())
             .map(|c| format!("sidebar.team.{c}"))
             .and_then(|slot| board.display_objective(&slot));
@@ -1069,20 +1096,49 @@ impl Game<'_> {
 
     /// `Hud.extractScoreboardSidebar` / `displayScoreboardSidebar`.
     pub(super) fn draw_scoreboard(&self, batch: &mut HudBatch) {
+        if let Some(draws) = self.scoreboard_draws(batch) {
+            hud_layout::paint(batch, &self.gui.atlas, &draws);
+        }
+    }
+
+    fn scoreboard_draws(&self, batch: &HudBatch) -> Option<std::sync::Arc<[hud_layout::GuiDraw]>> {
         let board = &self.score.board;
         let Some(objective) = self.sidebar_objective() else {
-            return;
+            self.score.clear_sidebar_cache();
+            return None;
         };
-        let draws = hud_overlays::sidebar(
-            batch.width as i32,
-            batch.height as i32,
-            board,
-            objective,
-            &self.gui.atlas.font,
-            self.settings.text_background(0.3),
-            self.settings.text_background(0.4),
-        );
-        hud_layout::paint(batch, &self.gui.atlas, &draws);
+        let draws = if mod_api::__private::listened(mod_api::HookId::DrawnText) {
+            self.score.clear_sidebar_cache();
+            // Listeners must observe per-frame text: build uncached, as before.
+            let mut contents = hud_overlays::sidebar_contents(board, objective);
+            use mod_api::DrawnTextKind as Kind;
+            self.drawn_text(Kind::SidebarTitle, &mut contents.0);
+            for line in &mut contents.1 {
+                self.drawn_text(Kind::SidebarLine, &mut line.name);
+                self.drawn_text(Kind::SidebarScore, &mut line.score);
+            }
+            hud_overlays::sidebar_draws(
+                batch.width as i32,
+                batch.height as i32,
+                contents,
+                &self.gui.atlas.font,
+                self.settings.text_background(0.3),
+                self.settings.text_background(0.4),
+            )
+            .into()
+        } else {
+            self.score.sidebar_cache.borrow_mut().draws(
+                board,
+                objective,
+                &self.gui.atlas.font,
+                batch.width as i32,
+                batch.height as i32,
+                self.settings.text_background(0.3),
+                self.settings.text_background(0.4),
+                horizon_client::lang::generation(),
+            )
+        };
+        Some(draws)
     }
 }
 
@@ -1095,9 +1151,23 @@ impl Game<'_> {
             (downloads.take_ready(), downloads.take_drawn())
         };
         self.skin_slots.next_frame(drawn);
+        self.lend_map_slots();
         for (location, rgba) in ready {
             self.store_skin(location, rgba);
         }
+        let room = self.skin_slots.room();
+        self.skin_downloads.borrow_mut().set_room(room);
+    }
+    /// Skins use the map slots no map has taken. True when a map just took one that held skins,
+    /// which then have no slot until they are stored again.
+    pub(super) fn lend_map_slots(&mut self) -> bool {
+        use horizon_client::hud::{MAP_SLOTS, SKINS_PER_MAP_SLOT};
+        let unused = MAP_SLOTS - self.maps.slots.taken();
+        let lost = self.skin_slots.lend(unused * SKINS_PER_MAP_SLOT);
+        for location in &lost {
+            self.gui.atlas.sprites.remove(location);
+        }
+        !lost.is_empty()
     }
 
     pub(super) fn flush_skin_slots(&mut self) {
@@ -1196,7 +1266,7 @@ impl Game<'_> {
         );
         let marked = horizon_hooks::engine::player_mark;
 
-        let inputs = TabInputs {
+        let mut inputs = TabInputs {
             players: &players,
             board,
             objective,
@@ -1210,7 +1280,28 @@ impl Game<'_> {
             ),
             upside_down: &up,
             mark: &marked,
+            replaced: None,
         };
+        let texts = mod_api::__private::listened(mod_api::HookId::DrawnText)
+            .then(|| self.tab_list.texts(&inputs));
+        // The list is whole again here: a mod may read its header and footer while it answers.
+        let replaced = texts.map(|mut texts| {
+            use mod_api::DrawnTextKind as Kind;
+            for (name, number) in &mut texts.rows {
+                self.drawn_text(Kind::TabListName, name);
+                if let Some(number) = number {
+                    self.drawn_text(Kind::TabListScore, number);
+                }
+            }
+            if let Some(header) = &mut texts.header {
+                self.drawn_text(Kind::TabListHeader, header);
+            }
+            if let Some(footer) = &mut texts.footer {
+                self.drawn_text(Kind::TabListFooter, footer);
+            }
+            texts
+        });
+        inputs.replaced = replaced.as_ref();
         let mut slots = Vec::new();
         let draws = self.tab_list.layout_with_latency(
             &inputs,
@@ -1363,6 +1454,9 @@ impl Env for GameEnv<'_, '_> {
         self.g.feedback(message);
     }
 }
+
+#[cfg(test)]
+mod drawn_text_tests;
 
 #[cfg(test)]
 mod tab_list_tests;

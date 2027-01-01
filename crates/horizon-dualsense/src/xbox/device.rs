@@ -1,6 +1,7 @@
 //! The pad over hidapi and Windows.Gaming.Input, and the thread that writes to it: writes block
 //! (a Bluetooth report can take milliseconds), so the game only hands over what the pad should
 //! do.
+#[cfg(not(target_os = "ios"))]
 use crate::dualshock;
 #[cfg(not(any(target_os = "ios", target_abi = "uwp")))]
 use crate::retry::{RETRY_INTERVAL, RetryBudget};
@@ -425,7 +426,7 @@ fn send_bluetooth<E: std::fmt::Display>(
 }
 
 /// Everywhere else the interrupt-out pipe is the path hidapi and SDL take, and it delivers.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "ios")))]
 fn write_bluetooth(device: &HidDevice, report: &[u8]) -> std::result::Result<(), HidError> {
     device.write(report).map(|_| ())
 }
@@ -589,7 +590,19 @@ pub struct Link {
 }
 
 impl Link {
-    /// No separate HID/WGI grips thread on UWP (gilrs handles Windows.Gaming.Input).
+    /// True while an old writer may still send its final motor stop.
+    #[cfg(all(windows, not(target_abi = "uwp")))]
+    pub fn stopping(target: Target) -> bool {
+        WORKERS.stopping(target)
+    }
+
+    /// No separate HID/WGI output worker on UWP.
+    #[cfg(target_abi = "uwp")]
+    pub fn stopping(_target: Target) -> bool {
+        false
+    }
+
+    /// No separate HID/WGI grips thread on UWP (WGI direct polling handles rumble).
     #[cfg(target_abi = "uwp")]
     pub fn start_grips(_target: Target) -> Link {
         Link::closed()

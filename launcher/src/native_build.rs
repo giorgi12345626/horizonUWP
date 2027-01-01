@@ -27,6 +27,43 @@ pub(super) struct Along {
 }
 
 impl Launcher {
+    /// Both recovery choices rebuild the installed set, including the usual consent,
+    /// world checks and backups. Never switch directly to a stale executable.
+    pub(crate) fn retry_start(&mut self, retry: native_mods::Recovery, previous: bool) -> bool {
+        let Some(instance) = self
+            .selected_instance()
+            .filter(|i| retry.applies(i))
+            .cloned()
+        else {
+            return false;
+        };
+        if self.native_step.is_some()
+            || self.running_instances().contains(&instance.id.as_str())
+            || self.starting_client.is_some()
+            || held_update::unchanged(&instance).is_err()
+        {
+            return false;
+        }
+        let (base, agreed) = if previous {
+            let Some(old) = retry
+                .previous(&instance)
+                .filter(|tag| self.installed.contains(tag))
+            else {
+                return false;
+            };
+            retry.go_back(old)
+        } else {
+            retry.retry()
+        };
+        self.crash = None;
+        self.native_along = None;
+        self.play_after_build = Some(instance.id.clone());
+        self.go(Page::Play);
+        self.home_tab = home_tabs::HomeTab::Mods;
+        self.build_native_for(instance, Some(base), agreed);
+        true
+    }
+
     /// The update card's Update: gets the mods that change with it first, if any, then builds on
     /// `to`. Until the build is there nothing of the instance changes.
     pub(super) fn update_native(
@@ -52,6 +89,7 @@ impl Launcher {
         self.native_done = None;
         self.native_progress = None;
         self.native_stopping = false;
+        native_mods::arm_cancel();
         self.native_step = Some(tr("Downloading the new mod versions…").into());
         let work = cx.background_executor().spawn(async move {
             let after = held_update::native_after(&instance, &check);
@@ -64,7 +102,32 @@ impl Launcher {
                 let stopped = std::mem::take(&mut this.native_stopping);
                 match after {
                     _ if stopped => this.native_done = Some(tr(native_mods::CANCELLED).into()),
-                    Ok(after) => {
+                    Ok(held_update::NativePlan::Failed(failed)) => {
+                        *this.mods.native_update.borrow_mut() = None;
+                        let error = failed.said.join("\n");
+                        this.native_log_preflight(&error);
+                        if this
+                            .selected_instance()
+                            .is_some_and(|i| i.id == instance.id)
+                            && this
+                                .held_builds()
+                                .is_some_and(|(on, to)| on == check.on && to == check.to)
+                        {
+                            this.held_updated(Ok(held_update::Again::of(
+                                &instance.id,
+                                &check,
+                                held_update::Outcome::Failed(*failed),
+                            )));
+                        } else {
+                            this.native_error = Some(error);
+                        }
+                    }
+                    Ok(held_update::NativePlan::Ready(after))
+                        if held_update::needs_no_build(&instance, &check, &after) =>
+                    {
+                        this.update_unbuilt(instance, check, cx);
+                    }
+                    Ok(held_update::NativePlan::Ready(after)) => {
                         this.native_along = Some(Along {
                             instance: instance.clone(),
                             base: to.clone(),
@@ -86,6 +149,51 @@ impl Launcher {
         .detach();
     }
 
+    /// The rest of [`Self::update_native`] when no native mod remains: the new mods are put in
+    /// place and the instance leaves its native build, with nothing to compile.
+    fn update_unbuilt(
+        &mut self,
+        instance: instances::Instance,
+        check: held_update::Check,
+        cx: &mut Context<Self>,
+    ) {
+        // This update owns the card: a tools install for an earlier build must not end on it.
+        self.native_tools_install = None;
+        self.native_step = Some(tr("Downloading the new mod versions…").into());
+        let work = cx
+            .background_executor()
+            .spawn(async move { held_update::switch_unbuilt(&instance, &check) });
+        cx.spawn(async move |this, cx| {
+            let done = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.unbuilt_done(done);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Ends [`Self::update_unbuilt`] on the card.
+    fn unbuilt_done(&mut self, done: Result<(), String>) {
+        self.native_step = None;
+        self.native_stopping = false;
+        *self.mods.native_update.borrow_mut() = None;
+        match done {
+            Ok(()) => {
+                self.instance_mods_changed();
+                self.mods.reload_pending = true;
+            }
+            Err(error) if error == native_mods::CANCELLED => {
+                self.native_done = Some(tr(native_mods::CANCELLED).into());
+            }
+            Err(error) => {
+                self.native_log_preflight(&error);
+                self.native_error = Some(error);
+            }
+        }
+        self.reload_instances();
+    }
+
     /// The update a build of instance `id` on `base` is, when its mods change with it.
     fn along(&self, id: &str, base: Option<&str>) -> Option<&Along> {
         let along = self.native_along.as_ref()?;
@@ -103,13 +211,20 @@ impl Launcher {
     }
 
     /// Goes on with the build the permission question was about.
-    pub(super) fn build_native_allowed(&mut self) {
-        let (base, back_up) = self.native_consent_build.take().unwrap_or_default();
-        // An update got its mods first, for the instance as it was then: another one can have been
-        // selected since, and a change of this one is refused below.
-        let along = (self.native_along.as_ref())
-            .filter(|along| base.as_deref() == Some(along.base.as_str()));
-        let instance = along.map_or_else(instances::selected, |along| along.instance.clone());
+    pub(super) fn build_native_allowed(&mut self, build: native_consent::Build) {
+        let (id, base, back_up) = build.request;
+        let instance = match instances::find_id(&id) {
+            Ok(instance) => instance,
+            Err(error) => return self.refuse_native_build(id, error),
+        };
+        if instance.home != build.home
+            || self.native_home(&instance, base.as_deref()) != build.source
+        {
+            return self.refuse_native_build(
+                id,
+                tr("The instance changed. Review its mods again before building.").into(),
+            );
+        }
         self.build_native_for(instance, base, back_up);
     }
 
@@ -134,8 +249,9 @@ impl Launcher {
     /// of the Horizon the instance plays; `back_up` is what the player agreed to about
     /// the worlds saved with mods the build switches off.
     pub(super) fn build_native_on(&mut self, base: Option<String>, back_up: BackUp) {
-        let instance = instances::selected();
-        self.build_native_for(instance, base, back_up);
+        if let Some(instance) = self.selected_instance().cloned() {
+            self.build_native_for(instance, base, back_up);
+        }
     }
 
     /// [`Self::build_native_on`] for `instance` itself, whichever is selected now: the build
@@ -148,7 +264,7 @@ impl Launcher {
         base: Option<String>,
         back_up: BackUp,
     ) {
-        if self.native_step.is_some() {
+        if self.picker.builds.busy() || self.native_step.is_some() {
             return;
         }
         // A build starting now owns the card: an Install still running for an earlier
@@ -170,19 +286,21 @@ impl Launcher {
         if self.refuse_unreadable(&instance.id, &home) {
             return;
         }
-        // Consent binds to each native mod as it now stands: a mod never consented to (a
-        // new one, say one a modpack turned on, or one whose files changed since) asks by
-        // name first, even when native mods were allowed before. The card stays under the
-        // question: Cancel goes back to it and turns just those mods off.
-        let unconsented = native_status::unconsented_enabled(&self.settings, &home);
+        // The whole group runs together. A new member, dependency or edit
+        // needs a fresh decision, without changing the selection on Cancel.
+        let unconsented = native_status::unconsented_build(&self.settings, &home, &instance.home);
         if !unconsented.is_empty() {
             let mods = native_status::enabled_names(&home)
                 .into_iter()
                 .filter(|(id, _)| unconsented.contains(id))
                 .map(|(id, manifest_name)| self.native_mod_named(&id, Some(&manifest_name)))
                 .collect();
-            self.pending_consent = Some(PendingConsent::build(mods, home));
-            self.native_consent_build = Some((base, back_up));
+            self.pending_consent = Some(PendingConsent::build_for(
+                mods,
+                home,
+                instance.home,
+                (instance.id, base, back_up),
+            ));
             return;
         }
         self.pending_consent = None;
@@ -195,6 +313,12 @@ impl Launcher {
         // attempt's (`native_log_page`).
         self.native_log_reset();
         self.native_for = Some(instance.id.clone());
+        if base.is_none() && instance.held.on.is_some() {
+            if let Some(tag) = instance.missing_pin(&self.installed) {
+                self.refuse_native_build(instance.id.clone(), backend::version_gone(tag));
+                return;
+            }
+        }
         let plays = self.version_of(&instance).cloned();
         let base = base.or_else(|| native_mods::base_for(plays.as_deref(), &self.installed, false));
         let Some(base) = base else {
@@ -327,7 +451,8 @@ impl Launcher {
     ) -> Snapshot {
         let plays = self.version_of(instance).cloned();
         let home = self.native_home(instance, Some(&base));
-        let consent = native_status::unconsented_enabled(&self.settings, &home).is_empty();
+        let consent =
+            native_status::unconsented_build(&self.settings, &home, &instance.home).is_empty();
         Snapshot::of(instance, plays, base, back_up, consent)
     }
 
@@ -429,7 +554,7 @@ impl Launcher {
                         },
                         switch
                             .as_ref()
-                            .map(|switch| switch as &native_mods::Switch<'_>),
+                            .map(|switch| (home.as_path(), switch as &native_mods::Switch<'_>)),
                         deliver,
                     )
                 },
@@ -603,6 +728,93 @@ mod tests {
             this.remove_unreadable(&twin);
             assert!(good.exists() && !twin.exists());
             assert_eq!(Installed::load(&home).unwrap().entries[0].project, "a");
+
+            // Another window selects a different instance during review.
+            // Preflight on resume must still report the original one's file.
+            this.request_native_build_consent();
+            let Some(PendingConsent::Build(build)) = this.pending_consent.take() else {
+                panic!("expected a build question");
+            };
+            let other = instances::create("Other", None).unwrap();
+            instances::select(&other.id).unwrap();
+            assert_eq!(instances::selected().id, other.id);
+            std::fs::write(&broken, "not a zip").unwrap();
+            this.native_for = None;
+            this.native_error = None;
+            this.build_native_allowed(*build);
+            assert_eq!(this.native_for.as_ref(), Some(&id));
+            assert!(this.native_error.as_ref().unwrap().contains("broken"));
+        });
+    }
+
+    #[gpui::test]
+    fn renewed_consent_keeps_play_until_declined(cx: &mut gpui::TestAppContext) {
+        const CHILD: &str = "HORIZON_RENEWED_CONSENT_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            crate::launcher_messages::tests::run_status_test(
+                "native_build::tests::renewed_consent_keeps_play_until_declined",
+                CHILD,
+                "Player",
+            );
+            return;
+        }
+        let instance = instances::selected();
+        let folder = instance.home.join(native_mods::INSTALLED);
+        std::fs::create_dir_all(&folder).unwrap();
+        write_mod(&folder.join("tick.hmod"), "tick");
+        std::fs::write(instance.home.join("horizon-mods.txt"), "mod.tick:true\n").unwrap();
+        let (launcher, cx) = cx.add_window_view(Launcher::new);
+        let window = cx.window_handle();
+        launcher.update(cx, |this, cx| {
+            let id = instance.id;
+            this.native_for = Some(id.clone());
+            this.native_failed_request = Some((id.clone(), None, BackUp::Ask));
+            this.play_after_build = Some(id.clone());
+            this.tx
+                .send(Msg::Native(Err(native_mods::Failed::NoConsent)))
+                .unwrap();
+            this.drain(window, cx);
+            assert!(matches!(
+                this.pending_consent,
+                Some(PendingConsent::Build(_))
+            ));
+            assert_eq!(this.play_after_build.as_ref(), Some(&id));
+            this.cancel_native_consent();
+            assert!(this.play_after_build.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn an_update_without_a_build_ends_the_card_like_a_build(cx: &mut gpui::TestAppContext) {
+        const CHILD: &str = "HORIZON_UNBUILT_CARD_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            crate::launcher_messages::tests::run_status_test(
+                "native_build::tests::an_update_without_a_build_ends_the_card_like_a_build",
+                CHILD,
+                "Player",
+            );
+            return;
+        }
+        let instance = instances::selected();
+        let (launcher, cx) = cx.add_window_view(Launcher::new);
+        launcher.update(cx, |this, cx| {
+            this.unbuilt_done(Err(native_mods::CANCELLED.into()));
+            assert!(this.native_error.is_none());
+            assert!(this.native_done.is_some());
+
+            this.mods.reload_pending = false;
+            this.unbuilt_done(Ok(()));
+            assert!(this.mods.reload_pending);
+
+            this.native_tools_install = Some(("other".into(), None, BackUp::Ask));
+            let check = held_update::Check {
+                on: "nightly-a".into(),
+                to: "nightly-b".into(),
+                mods: Default::default(),
+                worlds: Vec::new(),
+            };
+            this.update_unbuilt(instance, check, cx);
+            assert!(this.native_tools_install.is_none());
         });
     }
 
@@ -675,7 +887,7 @@ mod tests {
         sample.download = Some((4, 5));
         let (label, progress) = waiting_status(sample, "26.3", Some(&checking));
         assert_eq!(label, "Downloading from Mojang · 4 of 5 files");
-        assert_eq!(build_mode::percent(Some(progress)), 12);
+        assert_eq!(build_mode::percent(Some(progress)), Some(12));
 
         sample.step = PrepareStep::Sounds;
         sample.download = None;

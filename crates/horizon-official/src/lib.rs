@@ -11,7 +11,7 @@
 mod mod_audio;
 
 use horizon_platform::hooks::{self, Hooks};
-use horizon_platform::{mod_links, pages, settings};
+use horizon_platform::{mod_links, pack_browser, pages, settings};
 
 /// Every Horizon part in the game, in the order its hooks run.
 const PARTS: [&dyn Hooks; 7] = [
@@ -57,7 +57,7 @@ static MOD_LINKS: [mod_links::Links; 2] = [
         id: "horizon",
         license: Some(horizon_addresses::LICENSE),
         homepage: Some(horizon_addresses::WEBSITE),
-        issues: Some(horizon_addresses::ISSUES),
+        issues: Some(horizon_addresses::BUG_REPORT_FORM),
     },
 ];
 
@@ -79,10 +79,30 @@ pub fn register() {
     let late = PARTS.into_iter().map(hooks::register);
     let late = late.chain(STORES.into_iter().map(settings::register));
     let late = late.chain(MOD_LINKS.iter().map(mod_links::register));
+    let late = late.chain(std::iter::once(pack_browser::register(
+        &horizon_pack_browser::PROVIDER,
+    )));
     for result in late.chain(PAGES.into_iter().map(pages::register)) {
         if let Err(e) = result {
             // The executable registered after starting the game: a bug, not a player's problem.
             log::warn!("Horizon: an in-game part did not register: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MOD_LINKS;
+
+    #[test]
+    fn bug_report_link_targets_the_guided_form() {
+        let link = MOD_LINKS
+            .iter()
+            .find(|entry| entry.id == "horizon")
+            .unwrap();
+        assert_eq!(
+            link.issues,
+            Some("https://playhorizon.dev/docs/troubleshooting#report")
+        );
     }
 }

@@ -39,7 +39,7 @@ pub(in crate::game) fn server_sources(
     item_data: &ItemData,
     overlay: &horizon_world::loot::PackOverlay,
 ) -> std::io::Result<Arc<ResolvedSources>> {
-    server_sources_with(root, item_data, overlay, || {
+    server_sources_with(root, item_data, overlay, Default::default(), || {
         server_data_load(root, item_data)
     })
 }
@@ -48,6 +48,7 @@ fn server_sources_with(
     root: &std::path::Path,
     item_data: &ItemData,
     overlay: &horizon_world::loot::PackOverlay,
+    checked: horizon_items::recipe_sources::CheckedRecipes,
     load: impl FnOnce() -> std::io::Result<horizon_world::native_load_context::LoadContext>,
 ) -> std::io::Result<Arc<ResolvedSources>> {
     let generation = item_data.defaults().generation();
@@ -61,7 +62,7 @@ fn server_sources_with(
     }
     let context = load()?;
     let sources = Arc::new(
-        ResolvedSources::load(root, overlay, &context)
+        ResolvedSources::load_checked(root, overlay, &context, checked)
             .map_err(|error| std::io::Error::other(error.to_string()))?,
     );
     *slot = Some(ServerSources {
@@ -80,14 +81,15 @@ pub(in crate::game) fn initial_sources(
     root: &std::path::Path,
     item_data: &ItemData,
     overlay: &horizon_world::loot::PackOverlay,
+    checked: horizon_items::recipe_sources::CheckedRecipes,
 ) -> std::io::Result<Arc<ResolvedSources>> {
     use horizon_world::native_load_context::DataLoadOrigin;
     let context = item_data.context();
     if context.origin() == DataLoadOrigin::ServerDataLoad {
-        server_sources_with(root, item_data, overlay, || Ok(context.clone()))
+        server_sources_with(root, item_data, overlay, checked, || Ok(context.clone()))
     } else {
         Ok(Arc::new(
-            ResolvedSources::load(root, overlay, context)
+            ResolvedSources::load_checked(root, overlay, context, checked)
                 .map_err(|error| std::io::Error::other(error.to_string()))?,
         ))
     }
@@ -377,6 +379,15 @@ fn data_load_context(
     Ok(item_data.context().for_load(origin, ids))
 }
 
+/// A changed resource generation makes the earlier classification inconclusive.
+fn skip_preload(
+    content: &horizon_assets::resource_source::ResourceSource,
+    inert: bool,
+    current: &horizon_assets::resource_source::ResourceSource,
+) -> bool {
+    !inert && content.same_generation(current)
+}
+
 /// The registries and tags a server sends without data packs over them, read
 /// on a helper thread while a server's world prepares: most worlds have no
 /// packs, so it is what `sync_data` would load once the world is open.
@@ -387,8 +398,20 @@ pub(in crate::game) struct SyncPreload {
 }
 
 /// Start reading the server's data beside the world's preparation; `None`
-/// when it is read already, or being read (`preload_world_data`).
-pub(in crate::game) fn preload_sync_data(item_data: &Arc<ItemData>) -> Option<SyncPreload> {
+/// when it is already loading or the content layer would discard the work.
+pub(in crate::game) fn preload_sync_data(
+    res: &crate::game::Resources,
+    pack: &crate::game::PackResources,
+) -> Option<SyncPreload> {
+    // Even though a packed world cannot adopt the vanilla SyncData, an inert
+    // overlay reuses its expensive network recipe memo. Only skip a known miss.
+    if res.rest.get().is_some_and(|rest| {
+        let data = &rest.table_inputs;
+        skip_preload(&data.content, data.content_is_inert, &pack.data_changes)
+    }) {
+        return None;
+    }
+    let item_data = &res.core.item_data;
     let generation = item_data.defaults().generation();
     if !SYNC.try_lock().is_ok_and(|sync| {
         sync.damage.is_none()
@@ -450,6 +473,25 @@ mod initial_source_tests {
     use horizon_world::native_load_context::{DataLoadOrigin, LoadContext, LoadInputs};
 
     #[test]
+    fn only_matching_recipe_content_skips_the_vanilla_preload() {
+        use horizon_assets::resource_source::ResourceSource;
+        use horizon_client::lan::recipe_snapshot::overlay_is_inert;
+        use horizon_world::loot::PackOverlay;
+
+        let source = ResourceSource::default();
+        let current = source.clone();
+        let skip = |files: &[_], changes: &ResourceSource| {
+            skip_preload(&source, overlay_is_inert(&PackOverlay::new(files)), changes)
+        };
+        assert!(!skip(&[], &current));
+        let mut files = vec![("function/test:f".to_owned(), vec![b"say hi".to_vec()])];
+        assert!(!skip(&files, &current));
+        files.push(("recipe/test:wand".to_owned(), vec![b"{}".to_vec()]));
+        assert!(skip(&files, &current));
+        assert!(!skip(&files, &ResourceSource::default()));
+    }
+
+    #[test]
     fn client_preload_propagates_source_errors_instead_of_empty_tables() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("items.json"), "{}").unwrap();
@@ -460,7 +502,13 @@ mod initial_source_tests {
         let context = LoadContext::new(DataLoadOrigin::ClientPreload, inputs, [] as [&str; 0]);
         let data = ItemData::load(root.path(), context).unwrap();
         assert!(
-            initial_sources(root.path(), &data, &horizon_world::loot::PackOverlay::NONE).is_err()
+            initial_sources(
+                root.path(),
+                &data,
+                &horizon_world::loot::PackOverlay::NONE,
+                Default::default(),
+            )
+            .is_err()
         );
     }
 

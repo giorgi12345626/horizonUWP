@@ -22,6 +22,7 @@ fn uwp_memory_reading() -> Option<horizon_threads::memory_budget::Reading> {
 #[cfg(target_abi = "uwp")]
 fn uwp_bootstrap() {
     horizon_threads::memory_budget::set_provider(uwp_memory_reading);
+    let _ = horizon_platform::pack_browser::register(&horizon_pack_browser::PROVIDER);
     if let Ok(folder) = windows::Storage::ApplicationData::Current().and_then(|d| d.LocalFolder())
         && let Ok(path) = folder.Path()
     {

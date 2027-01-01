@@ -18,6 +18,8 @@ horizon-mod-host = { path = "../horizon-mod-host", default-features = false }
 horizon-gamecontroller = { path = "../horizon-gamecontroller", optional = true }
 
 [target.'cfg(target_abi = "uwp")'.dependencies]
+horizon-pack-browser = { path = "../horizon-pack-browser" }
+horizon-platform = { path = "../horizon-platform" }
 horizon-threads = { path = "../horizon-threads" }
 windows = { version = "0.62.2", features = ["Storage", "Storage_Search", "System"] }
 

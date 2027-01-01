@@ -133,7 +133,7 @@ impl Game<'_> {
             let secs = (-m.extra.age / 20) as f32 * 0.1;
             // AgeableMob.ageUp: a grown cube is size 2 (SulfurCube.ageBoundaryReached).
             horizon_client::mobs::ai::age_up(m, secs as i32, false);
-            self.consume_held();
+            self.use_player_item();
             self.sulfur_sound(index, "entity.small_sulfur_cube.eat");
             return Ok(true);
         }
@@ -198,6 +198,11 @@ impl Game<'_> {
             self.eject_sulfur_block(index);
             let held = self.held().cloned().map(|s| ItemStack { count: 1, ..s });
             self.mobs[index].extra.set_body_stack(held);
+            // SulfurCube.equipItem: setItemSlotAndDropWhenKilled.
+            horizon_client::mobs::finalize::guarantee_equipped_drop(
+                &mut self.mobs[index],
+                horizon_items::equipment::BODY,
+            );
             self.consume_held_for_transfer();
             self.sulfur_sound(index, "entity.sulfur_cube.absorb");
             // Entity.gameEvent(ENTITY_INTERACT): the cube is the source.
@@ -216,7 +221,6 @@ impl Game<'_> {
     /// (`SulfurCube.canBePickedUpWithBucket`: an empty bucket), as the water
     /// bucket's mobs are picked up in `interact_mob`.
     fn bucket_sulfur_cube(&mut self, index: usize) {
-        let held = self.held().cloned();
         let m = &self.mobs[index];
         self.audio.play(
             "minecraft:item.bucket.fill_sulfur_cube",
@@ -224,26 +228,7 @@ impl Game<'_> {
             1.0,
             1.0,
         );
-        // getBucketItemStack, then saveToBucketTag.
-        let mut filled = ItemStack::new("minecraft:sulfur_cube_bucket", 1);
-        filled.extra = Some(std::sync::Arc::new(
-            horizon_client::entity_nbt::bucket_components(m),
-        ));
-        self.trigger_item("minecraft:filled_bucket", &filled);
-        // PlayerInteractTrigger: the bucket as it was, and the cube picked up.
-        if let Some(stack) = &held {
-            let target = self.mob_entity(&self.mobs[index]);
-            self.trigger_item_entity("minecraft:player_interacted_with_entity", stack, &target);
-        }
-        let id = self.mobs[index].id;
-        // Leashable.dropLeash, then discard.
-        self.break_leash(id, true, false);
-        self.mobs[index].removed = true;
-        // ItemUtils.createFilledResult.
-        self.filled_result(filled);
-        if let (Some(player), Some(name)) = (self.lan_acting_uuid, self.lan_acting_name.clone()) {
-            self.native_player_bucket_entity(player, &name, id as i32, "minecraft:sulfur_cube");
-        }
+        self.bucket_mob(index, "minecraft:sulfur_cube_bucket");
     }
     /// The resident sulfur cubes whose adopted body (`adopted_body`, the
     /// body `collectEquipmentChanges` last took) explodes, with its fuse:
@@ -362,10 +347,7 @@ impl Game<'_> {
             // found again by id. Vanilla's `take` skips a removed item, but
             // the cube still swallows a copy of the stack it read first.
             if let Some((j, emptied)) = split_one(&mut self.dropped, taken_item.id) {
-                self.add_pickup(
-                    super::pickups::Taken::Item(Box::new(taken_item)),
-                    super::pickups::Collector::Mob(id),
-                );
+                horizon_gameplay::mob_level::MobLevel::take(self, id, 1, taken_item);
                 if emptied {
                     self.remove_dropped(j);
                 }
@@ -375,6 +357,11 @@ impl Game<'_> {
             };
             let m = &mut self.mobs[i];
             m.extra.set_body_stack(Some(swallowed));
+            // SulfurCube.pickUpItem: setGuaranteedDrop(BODY).
+            horizon_client::mobs::finalize::guarantee_equipped_drop(
+                m,
+                horizon_items::equipment::BODY,
+            );
             m.extra.point = None;
             self.sulfur_sound(i, "entity.sulfur_cube.absorb");
         }

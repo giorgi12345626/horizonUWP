@@ -102,21 +102,63 @@ impl Game<'_> {
             self.keep_guest_actor_sound("minecraft:item.bucket.fill_powder_snow");
         }
         self.post_block_game_event("minecraft:fluid_pickup", pos, Some(Who::Player), None);
-        let filled = ItemStack::new(filled, 1);
-        self.filled_result(filled.clone());
-        self.trigger_item("minecraft:filled_bucket", &filled);
+        self.bucket_filled(filled);
         self.swing_arm();
         Ok(())
     }
+    /// The end of `BucketItem.use` with an empty bucket: `ItemUtils.createFilledResult`, then
+    /// `filled_bucket` with the stack that `Inventory.add` may have emptied. A `bucket` that
+    /// replaces the last empty one reaches the hand after the trigger
+    /// (`ServerPlayerGameMode.useItem`), over whatever a reward function put there.
+    pub(super) fn bucket_filled(&mut self, bucket: &str) {
+        let slot = self.held_slot();
+        let mut filled = ItemStack::new(bucket, 1);
+        let last = !self.creative
+            && self
+                .stack_in_mut(slot)
+                .as_ref()
+                .is_none_or(|s| s.count <= 1);
+        if last {
+            *self.stack_in_mut(slot) = None;
+        } else if self.filled_result_in(slot, filled.clone(), true) {
+            filled = ItemStack::new("minecraft:air", 0);
+        }
+        self.trigger_item("minecraft:filled_bucket", &filled);
+        if last {
+            *self.stack_in_mut(slot) = Some(filled);
+        }
+    }
     /// `ItemUtils.createFilledResult(held, player, filled)` for the held stack.
     pub(super) fn filled_result(&mut self, filled: ItemStack) {
+        self.filled_result_in(self.held_slot(), filled, true);
+    }
+    /// `ItemUtils.createFilledResult(held, player, filled, limit_creative)` for the stack in
+    /// `slot` (`stack_in_mut`'s numbers).
+    pub(super) fn filled_result_in(
+        &mut self,
+        slot: usize,
+        filled: ItemStack,
+        limit_creative: bool,
+    ) -> bool {
+        let mut held = HeldSlot {
+            game: self,
+            slot,
+            dropper: None,
+        };
+        cauldron::create_filled_result(&mut held, filled, limit_creative)
+    }
+    /// `Inventory.add`, and `Player.drop(stack, false)` for what it refuses: thrown along the
+    /// view, or gone in creative.
+    pub(super) fn add_or_drop(&mut self, mut stack: ItemStack) {
         let slot = self.held_slot();
         let mut held = HeldSlot {
             game: self,
             slot,
             dropper: None,
         };
-        cauldron::create_filled_result(&mut held, filled, true);
+        if !cauldron::Player::add(&mut held, &mut stack) {
+            cauldron::Player::drop_stack(&mut held, stack);
+        }
     }
     /// `BeehiveBlock.useItemOn`'s glass-bottle branch, as the server copy
     /// runs it (`use_beehive`): the bottle shrinks unconditionally — vanilla
@@ -180,10 +222,13 @@ impl cauldron::Player for HeldSlot<'_, '_> {
         let rest = self.game.add_stack_to_inventory(stack.clone());
         added(stack, rest, self.game.creative)
     }
+    /// `Inventory.contains`, which looks at the offhand and the armour too.
     fn contains(&self, stack: &ItemStack) -> bool {
         self.game
             .inventory
             .iter()
+            .chain([&self.game.offhand])
+            .chain(&self.game.armor)
             .flatten()
             .any(|have| have.same_item_same_components(stack))
     }

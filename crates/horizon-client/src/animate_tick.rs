@@ -355,7 +355,10 @@ impl AnimateTables {
         let kinds = (0..registry.len() as u32)
             .map(|id| {
                 registry.state(BlockStateId(id)).map_or(Animate::None, |s| {
-                    classify(&s.name, &|k| s.properties.get(k).cloned())
+                    // A block with a block entity of its own animates as its mod says.
+                    let template = registry.template(&s.name);
+                    let block = crate::block_entity_types::acts_as(&s.name, template);
+                    classify(block, &|k| s.properties.get(k).cloned())
                 })
             })
             .collect();
@@ -435,6 +438,11 @@ impl AnimateTables {
     pub fn is_lit_campfire(&self, state: u32) -> bool {
         matches!(self.kind(BlockStateId(state)), Animate::Campfire { .. })
     }
+    /// What a state animates, for a test to compare two states.
+    #[cfg(test)]
+    pub(crate) fn describe(&self, state: BlockStateId) -> String {
+        format!("{:?}", self.kind(state))
+    }
 }
 
 /// Per-game enchant answers supplied to ambient workers. Shared resource tables never own
@@ -477,7 +485,7 @@ pub struct AnimateContext<'a> {
     pub enchant_power: &'a EnchantPower,
     pub world: &'a World,
     pub facts: &'a BlockFacts,
-    pub collision: &'a BlockCollisionRegistry<'a>,
+    pub collision: &'a BlockCollisionRegistry,
     pub biomes: &'a Biomes,
     pub registry: &'a BlockRegistry,
     /// `Level.isRainingAt`.
@@ -2197,6 +2205,7 @@ pub fn make_campfire_smoke(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{HashMap, HashSet};
 
     #[test]
     fn enchant_power_cache_queries_once_per_state_and_remains_worker_safe() {
@@ -2259,7 +2268,6 @@ mod tests {
     #[test]
     fn doused_campfire_smoke_goes_through_the_particle_limiter() {
         use horizon_core::random::RandomSource as _;
-        use std::collections::{HashMap, HashSet};
         let run = |level: u8, camera: [f64; 3]| {
             let mut engine = ParticleEngine::new(
                 &crate::resource_source::ResourceSource::indexed(Default::default()),
@@ -2321,6 +2329,34 @@ mod tests {
             Animate::CandleCake
         );
     }
+    fn test_context<'a>(
+        world: &'a World,
+        facts: &'a BlockFacts,
+        collision: &'a BlockCollisionRegistry,
+        biomes: &'a Biomes,
+        registry: &'a BlockRegistry,
+        enchant_power: &'a EnchantPower,
+    ) -> AnimateContext<'a> {
+        AnimateContext {
+            world,
+            facts,
+            collision,
+            biomes,
+            registry,
+            raining_at: &|_: [i32; 3]| false,
+            height_no_leaves: &|_: [i32; 3]| 0,
+            firefly_bush_sounds: false,
+            creaking_active: false,
+            sky_darken: 0,
+            marker: None,
+            model_offset: &|_: BlockStateId, _: i32, _: i32| -> Option<[f64; 3]> { None },
+            gateway_particles: &|_: BlockStateId, _: [i32; 3]| 0,
+            thundering: false,
+            ultrawarm: false,
+            enchant_power,
+        }
+    }
+
     /// `NetherPortalBlock.animateTick` picks the curtain's axis with
     /// `getBlockState(pos.west()).is(this)`, and `is` compares the block: a
     /// portal of the other axis still counts, so its particles leave the z
@@ -2329,10 +2365,7 @@ mod tests {
     fn nether_portal_curtain_follows_a_neighbour_of_the_other_axis() {
         use crate::{assets::Assets, chunk::Chunk};
         use horizon_world::chunk::BlockState as StateSpec;
-        use std::{
-            collections::{HashMap, HashSet},
-            sync::Arc,
-        };
+        use std::sync::Arc;
         let root = std::env::var_os("HORIZON_TEST_RESOURCES")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
@@ -2344,7 +2377,7 @@ mod tests {
             return;
         }
         let assets = Assets::load(&root).unwrap();
-        let registry = assets.registry;
+        let registry = &assets.registry;
         let facts = BlockFacts::load(&root, registry).unwrap();
         let biomes = Biomes::load(&crate::resource_source::ResourceRoot::directory(
             root.clone(),
@@ -2373,28 +2406,8 @@ mod tests {
             if let Some((dx, neighbour)) = neighbour {
                 world.set(dx, 64, 0, neighbour).unwrap();
             }
-            let raining_at = |_: [i32; 3]| false;
-            let height = |_: [i32; 3]| 0;
-            let no_offset = |_: BlockStateId, _: i32, _: i32| -> Option<[f64; 3]> { None };
-            let no_gateway = |_: BlockStateId, _: [i32; 3]| 0;
-            let ctx = AnimateContext {
-                world: &world,
-                facts: &facts,
-                collision: &collision,
-                biomes: &biomes,
-                registry,
-                raining_at: &raining_at,
-                height_no_leaves: &height,
-                firefly_bush_sounds: false,
-                creaking_active: false,
-                sky_darken: 0,
-                marker: None,
-                model_offset: &no_offset,
-                gateway_particles: &no_gateway,
-                thundering: false,
-                ultrawarm: false,
-                enchant_power: &EnchantPower::default(),
-            };
+            let power = EnchantPower::default();
+            let ctx = test_context(&world, &facts, &collision, &biomes, registry, &power);
             let mut engine = ParticleEngine::new(
                 &crate::resource_source::ResourceSource::directory(Path::new("").to_path_buf()),
                 &HashMap::new(),
@@ -2470,10 +2483,7 @@ mod tests {
     #[test]
     fn recording_animate_picks_changes_no_vanilla_draw() {
         use crate::{assets::Assets, chunk::Chunk};
-        use std::{
-            collections::{HashMap, HashSet},
-            sync::Arc,
-        };
+        use std::sync::Arc;
         let root = std::env::var_os("HORIZON_TEST_RESOURCES")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
@@ -2485,7 +2495,7 @@ mod tests {
             return;
         }
         let assets = Assets::load(&root).unwrap();
-        let registry = assets.registry;
+        let registry = &assets.registry;
         let facts = BlockFacts::load(&root, registry).unwrap();
         let biomes = Biomes::load(&crate::resource_source::ResourceRoot::directory(
             root.clone(),
@@ -2501,24 +2511,8 @@ mod tests {
                     .insert((cx, cz), Arc::new(Chunk::empty(cx, cz)));
             }
         }
-        let ctx = AnimateContext {
-            world: &world,
-            facts: &facts,
-            collision: &collision,
-            biomes: &biomes,
-            registry,
-            raining_at: &|_: [i32; 3]| false,
-            height_no_leaves: &|_: [i32; 3]| 0,
-            firefly_bush_sounds: false,
-            creaking_active: false,
-            sky_darken: 0,
-            marker: None,
-            model_offset: &|_: BlockStateId, _: i32, _: i32| -> Option<[f64; 3]> { None },
-            gateway_particles: &|_: BlockStateId, _: [i32; 3]| 0,
-            thundering: false,
-            ultrawarm: false,
-            enchant_power: &EnchantPower::default(),
-        };
+        let power = EnchantPower::default();
+        let ctx = test_context(&world, &facts, &collision, &biomes, registry, &power);
         let run = |record: bool| {
             let mut engine = ParticleEngine::new(
                 &crate::resource_source::ResourceSource::directory(Path::new("").to_path_buf()),

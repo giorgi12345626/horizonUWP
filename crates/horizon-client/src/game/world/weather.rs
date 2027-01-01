@@ -52,11 +52,19 @@ impl Game<'_> {
     /// Whether precipitation at a column is snow (Biome.coldEnoughToSnow:
     /// height adjusted temperature) or none (no precipitation).
     pub(super) fn precipitation(&self, x: i32, y: i32, z: i32) -> Option<bool> {
-        let chunk = self.world.chunks.get(&(x >> 4, z >> 4))?;
+        let chunk = self.world.visible_chunk(x >> 4, z >> 4)?;
         self.res
             .biomes()
             .get(chunk.biome(x, y, z))
-            .snows_at(x, y, z)
+            .snows_at_with_snow_start_offset(
+                x,
+                y,
+                z,
+                Dim::sea_level_of_id(self.dim.id()),
+                horizon_world::level::client_tectonic_snow_start_offset_of(
+                    horizon_core::LevelKey::parse(self.dim.id()).ok()?,
+                ),
+            )
     }
 
     /// `Level.isRainingAt`: it rains, the sky light is 15, nothing that stops

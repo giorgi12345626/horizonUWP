@@ -60,6 +60,60 @@ class RustTests(unittest.TestCase):
         self.assertFalse(found["helper"].is_test)
         self.assertIn("f();", found["helper"].body)
 
+    def test_a_test_attribute_behind_a_condition_makes_a_test(self):
+        for attribute in ("cfg_attr(test, test)", "cfg_attr(not(miri), tokio :: test(flavor = \"x\"))",
+                          "cfg_attr(all(unix, test), allow(dead_code), test)", "cfg_attr(unix, cfg_attr(test, test))"):
+            with self.subTest(attribute=attribute):
+                source = f"#[{attribute}]\nfn t() {{ with_game(); }}\n"
+                self.assertTrue(rust_tests.functions(source)[0].is_test)
+                self.assertEqual(check.offenders(source, ["with_game"])[0][1], "with_game")
+        for attribute in ("cfg_attr(test, allow(dead_code))", "cfg_attr(test, allow(test))", "cfg_attr(test)",
+                          "m([#[cfg_attr(test, test)] fn g() {}])",
+                          "cfg_attr(test, m([#[cfg_attr(test, test)] fn g() {}]))"):
+            with self.subTest(attribute=attribute):
+                self.assertFalse(rust_tests.functions(f"#[{attribute}]\nfn t() {{}}\n")[-1].is_test)
+
+    def test_a_fn_token_tree_inside_an_attribute_is_not_a_function(self):
+        # `#[some_macro(...)]` takes a token tree; the `fn generated` in it is not an item and must not
+        # inherit the `#[test]` of an earlier item and be reported as a test that boots the game.
+        source = textwrap.dedent("""\
+            #[test]
+            #[some_macro(fn generated() { with_game(); })]
+            fn real() {}
+            """)
+        found = {function.name: function for function in rust_tests.functions(source)}
+        self.assertEqual(set(found), {"real"})
+        self.assertTrue(found["real"].is_test)
+        self.assertEqual([(function.name, chain) for function, chain in check.offenders(source, ["with_game"])], [])
+        spaced = source.replace("#[some_macro(", "# [some_macro(")
+        self.assertEqual({f.name for f in rust_tests.functions(spaced)}, {"real"})
+
+    def test_a_fn_token_tree_is_excluded_in_every_attribute_form(self):
+        # Attributes are matched as whole token trees, so a `fn` inside one is skipped however the tree
+        # is written: with `;`/`{}` before the opener, a nested `[`, an inner attribute, or a nested
+        # attribute that must not be lent to the `fn` inside it.
+        for source in ("#[m(struct S; fn g() {})] fn real() {}",
+                       "#[m({} fn g() {})] fn real() {}",
+                       "#[m([fn g() {}])] fn real() {}",
+                       "#![m(fn g() {})] fn real() {}",
+                       "#[m([#[test] fn g() {}])] fn real() {}"):
+            with self.subTest(source=source):
+                found = {function.name: function for function in rust_tests.functions(source)}
+                self.assertEqual(set(found), {"real"})
+                self.assertFalse(found["real"].is_test)
+
+    def test_a_function_with_angle_operators_in_its_signature_is_found(self):
+        # `<` and `<<` in a const expression are operators, not generic delimiters: they must not hide
+        # the function (and its body) from the guards that read it.
+        for signature in ("fn f<T: Foo<{ N < M }>>() { body(); }",
+                          "fn f<const N: usize = { 1 << 2 }>() { body(); }",
+                          "fn f(x: [u8; 1 << 2]) { body(); }",
+                          "fn f(_: [u8; { let b = 2 > 1; b as usize }]) { body(); }"):
+            with self.subTest(signature=signature):
+                found = {function.name: function for function in rust_tests.functions(signature)}
+                self.assertEqual(set(found), {"f"})
+                self.assertIn("body();", found["f"].body)
+
 
 class GameBootCheck(unittest.TestCase):
     NAMES = ["Game::new", "with_game"]
@@ -99,6 +153,114 @@ class GameBootCheck(unittest.TestCase):
             #[ignore = "daily"]
             fn moved() { Game::<'a, T>::new(1); }
             """), [("boots", "Game::new")])
+
+    def test_a_qualified_path_spelling_does_not_hide_the_fixture(self):
+        pattern = check.call("Game::new")
+        for snippet in ("<Game>::new()", "<crate::Game>::new()", "<Game<T>>::new()"):
+            with self.subTest(snippet=snippet):
+                self.assertIsNotNone(pattern.search(snippet), snippet)
+        for snippet in ("Vec<Game>::new()", "Vec::<Game>::new()", "something::<Game>::new()"):
+            with self.subTest(snippet=snippet):
+                self.assertIsNone(pattern.search(snippet), snippet)
+        self.assertEqual(self.offenders("""\
+            #[test]
+            fn qualified_value() { let make = <Game>::new; let _ = make(); }
+            #[test]
+            fn crate_qualified_value() { let make = <crate::Game>::new; let _ = make(); }
+            #[test]
+            fn qualified_call() { <Game>::new(1); }
+            #[test]
+            fn generic_qualified_value() { let make = <Game<T>>::new; }
+            #[test]
+            fn non_fixture_type() { let make = <Other>::new; let _ = make(); }
+            #[test]
+            fn non_fixture_crate_type() { let make = <crate::Other>::new; let _ = make(); }
+            #[test]
+            fn generic_argument_type() { let v = Vec::<Game>::new(); }
+            """), [
+                ("qualified_value", "Game::new"),
+                ("crate_qualified_value", "Game::new"),
+                ("qualified_call", "Game::new"),
+                ("generic_qualified_value", "Game::new"),
+            ])
+
+    def test_a_fixture_taken_as_a_value_boots_the_game(self):
+        self.assertEqual(self.offenders("""\
+            use crate::fixtures::{with_game as with_base_game, Game as LoadedGame};
+            fn helper() { run(with_game); }
+            #[test]
+            fn bound() { let boot = with_game; boot(|game| {}); }
+            #[test]
+            fn passed() { run(with_game); }
+            #[test]
+            fn paired() { let pair = (with_game, Game::new); }
+            #[test]
+            fn aliased() { run(with_base_game); }
+            #[test]
+            fn aliased_type() { let make = LoadedGame::new; }
+            #[test]
+            fn path_qualified() { run(crate::fixtures::with_game); }
+            #[test]
+            fn turbofish_value() { let boot = with_game::<T>; }
+            #[test]
+            fn turbofish_type_value() { let make = Game::new::<T>; }
+            #[test]
+            fn through_helper() { run(helper); }
+            #[test]
+            fn called_and_taken() { with_game::<T>(|game| {}); run(with_game); }
+            #[test]
+            #[ignore = "daily"]
+            fn moved() { run(with_game); }
+            """), [
+                ("bound", "with_game"),
+                ("passed", "with_game"),
+                ("paired", "Game::new"),
+                ("aliased", "with_base_game -> with_game"),
+                ("aliased_type", "LoadedGame::new -> Game::new"),
+                ("path_qualified", "with_game"),
+                ("turbofish_value", "with_game"),
+                ("turbofish_type_value", "Game::new"),
+                ("through_helper", "helper -> with_game"),
+                ("called_and_taken", "with_game"),
+            ])
+
+    def test_a_name_that_is_not_the_fixture_does_not_boot_the_game(self):
+        self.assertEqual(self.offenders("""\
+            #[test]
+            fn field_and_method() { let x = obj.with_game; }
+            #[test]
+            fn longer_names() { run(with_game_at); run(my_with_game); let x = Game::newer; let y = MyGame::new; }
+            #[test]
+            fn macro_name() { with_game!(x); with_game!{x} with_game![x]; }
+            #[test]
+            fn field_name() { let s = S { with_game: 1 }; }
+            #[test]
+            fn mentioned() { let text = "with_game"; // with_game
+            }
+            #[test]
+            fn imported_only() { use crate::fixtures::with_game; }
+            #[test]
+            fn longer_path() { run(with_game::thing); }
+            """), [])
+
+    def test_a_helper_may_be_a_method_but_its_field_namesake_is_not_it(self):
+        self.assertEqual(self.offenders("""\
+            fn boot() { with_game(|game| {}); }
+            #[test]
+            fn method() { obj.boot(); }
+            #[test]
+            fn value() { run(boot); }
+            #[test]
+            fn field() { let x = obj.boot; }
+            """), [("method", "boot -> with_game"), ("value", "boot -> with_game")])
+
+    def test_a_function_that_binds_the_name_is_searched_for_calls_only(self):
+        self.assertEqual(self.offenders("""\
+            #[test]
+            fn local() { let with_game = 1; run(with_game); }
+            #[test]
+            fn qualified_call() { let with_game = 1; crate::fixtures::with_game(|_| {}); }
+            """), [("qualified_call", "with_game")])
 
     def test_import_aliases_reach_fixtures_directly_and_through_helpers(self):
         self.assertEqual(self.offenders("""\

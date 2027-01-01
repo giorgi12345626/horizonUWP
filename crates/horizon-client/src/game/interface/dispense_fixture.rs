@@ -125,6 +125,13 @@ fn floor_pos(p: [f64; 3]) -> String {
     )
 }
 
+/// A sound's exact place, category and volume.
+fn heard(name: &str, at: [f64; 3], source: usize, volume: f32) -> String {
+    let [x, y, z] = at.map(num);
+    let source = horizon_client::settings::SOUND_SOURCES[source];
+    format!("H {name} {x} {y} {z} {source} {}", num(f64::from(volume)))
+}
+
 /// The targets a case put in front of the dispenser.
 enum Target {
     Mob(u32),
@@ -565,12 +572,20 @@ impl Game<'_> {
             .collect();
         out.extend(log);
         out.extend(event_sounds);
+        let detail = case["heard"] == true;
         for sound in self.audio.capture.take().unwrap_or_default() {
             out.push(format!("S {} {}", floor_pos(sound.position), sound.event));
+            if detail {
+                let at = sound.position;
+                out.push(heard(&sound.event, at, sound.source, sound.volume));
+            }
         }
         // The sounds bound to an entity (a sheared mob's) are the server's too.
         for s in std::mem::take(&mut self.bound_sounds) {
             out.push(format!("S {} {}", floor_pos(s.at), s.name));
+            if detail {
+                out.push(heard(&s.name, s.at, s.source.index(), s.volume));
+            }
         }
         out.extend(used);
         out.push(format!("rng {}", self.world.random.next_long()));
@@ -703,25 +718,65 @@ impl Game<'_> {
         Ok(out)
     }
 
+    fn fixture_stack_and_mode(&mut self, op: &Value) -> Result<Option<ItemStack>> {
+        let stack = parse_stack(op["item"].as_str().unwrap_or("-"))?;
+        self.mode = if op["creative"].as_bool().unwrap_or(false) {
+            GameMode::Creative
+        } else if op["adventure"].as_bool().unwrap_or(false) {
+            GameMode::Adventure
+        } else {
+            GameMode::Survival
+        };
+        self.creative = self.mode == GameMode::Creative;
+        Ok(stack)
+    }
+
+    /// Trace the two server interactions separately. Only the block packet
+    /// provides a hit. The item must cast its own ray from the player's eyes.
+    fn fixture_fluid_packets(&mut self, out: &mut Vec<String>) -> Result<()> {
+        use super::GuestUse;
+        use horizon_client::first_person::Hand;
+        for (phase, packet) in [
+            ("block", GuestUse::OnBlock(Hand::Main)),
+            ("item", GuestUse::Item(Hand::Main)),
+        ] {
+            self.guest_use = Some(packet);
+            let used = self.use_item_as_player();
+            self.guest_use = None;
+            self.forced_hit = None;
+            let handled = used?.is_some();
+            let result = if self.use_failed {
+                "fail"
+            } else if handled {
+                "success"
+            } else {
+                "pass"
+            };
+            if phase == "block" {
+                out.push(format!("block {result} held {}", canon_stack(self.held())));
+            } else {
+                out.push(format!("item {result}"));
+            }
+            if handled {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// A player three blocks south of `pos`, turned to the case's `yaw`,
     /// right-clicks its top face (or the case's `face`) holding
     /// the case's item (`use_item_as_player` on that hit): the statistics,
     /// the held stack and the item it started using, as
     /// `VanillaDispenserOracle.useItem` prints them.
     fn fixture_use_item(&mut self, pos: BlockPos, op: &Value) -> Result<Vec<String>> {
-        let stack = parse_stack(op["item"].as_str().unwrap_or("-"))?;
-        self.mode = if op["creative"].as_bool().unwrap_or(false) {
-            GameMode::Creative
-        } else {
-            GameMode::Survival
-        };
-        self.creative = self.mode == GameMode::Creative;
+        let stack = self.fixture_stack_and_mode(op)?;
         let distance = op["distance"].as_f64().unwrap_or(3.0);
         let mut player = PlayerMotion::new(
             self.motion,
             horizon_core::geometry::Vec3::new(
                 f64::from(pos.x) + 0.5,
-                f64::from(pos.y) + 1.0,
+                f64::from(pos.y) + op["height"].as_f64().unwrap_or(1.0),
                 f64::from(pos.z) + 0.5 + distance,
             ),
         )?;
@@ -777,12 +832,24 @@ impl Game<'_> {
             inside: false,
         });
         self.chat_capture = Some(Vec::new());
-        let used = self.use_item_as_player();
+        let mut out = Vec::new();
+        let used = match op["fluid_dispatch"].as_str() {
+            Some("packets") => self.fixture_fluid_packets(&mut out),
+            Some("click") => self.use_item_as_player().map(|hand| {
+                use horizon_client::first_person::Hand;
+                let accepted = match hand {
+                    Some(Hand::Main) => "main",
+                    Some(Hand::Off) => "off",
+                    None => "none",
+                };
+                out.push(format!("click {accepted}"));
+            }),
+            _ => self.use_item_as_player().map(|_| ()),
+        };
         self.forced_hit = None;
         let messages = self.chat_capture.take().unwrap_or_default();
         used?;
         self.process_level_events()?;
-        let mut out = Vec::new();
         for m in messages {
             let key = m.component()["translate"]
                 .as_str()
@@ -828,13 +895,7 @@ impl Game<'_> {
     /// reaches `Player.interactOn`: whether the click was taken and the held
     /// stack, as `VanillaDispenserOracle.useEntity` prints them.
     fn fixture_use_entity(&mut self, op: &Value, targets: &[Target]) -> Result<Vec<String>> {
-        let stack = parse_stack(op["item"].as_str().unwrap_or("-"))?;
-        self.mode = if op["creative"].as_bool().unwrap_or(false) {
-            GameMode::Creative
-        } else {
-            GameMode::Survival
-        };
-        self.creative = self.mode == GameMode::Creative;
+        let stack = self.fixture_stack_and_mode(op)?;
         let p = &op["player"];
         let at = horizon_core::geometry::Vec3::new(
             p[0].as_f64().unwrap_or(0.0),
@@ -948,13 +1009,7 @@ impl Game<'_> {
     /// (the mace's smash, post-attack enchantments, the wear), as
     /// `VanillaDispenserOracle.attack` prints them.
     fn fixture_attack(&mut self, op: &Value, targets: &[Target]) -> Result<Vec<String>> {
-        let stack = parse_stack(op["item"].as_str().unwrap_or("-"))?;
-        self.mode = if op["creative"].as_bool().unwrap_or(false) {
-            GameMode::Creative
-        } else {
-            GameMode::Survival
-        };
-        self.creative = self.mode == GameMode::Creative;
+        let stack = self.fixture_stack_and_mode(op)?;
         let v3 = |v: &Value| {
             horizon_core::geometry::Vec3::new(
                 v[0].as_f64().unwrap_or(0.0),
@@ -1202,7 +1257,7 @@ impl Game<'_> {
             return;
         };
         let chunk = Arc::make_mut(chunk);
-        let saved = Arc::make_mut(chunk.saved.get_or_insert_with(Default::default));
+        let saved = Arc::make_mut(chunk.saved.get_or_insert_default());
         let at = |t: &Tag| {
             t.get("x") == Some(&Tag::Int(p.0))
                 && t.get("y") == Some(&Tag::Int(p.1))
@@ -1269,13 +1324,7 @@ impl Game<'_> {
     /// statistics and the held stack, as `VanillaDispenserOracle.mine` prints
     /// them.
     fn fixture_mine(&mut self, pos: BlockPos, op: &Value) -> Result<Vec<String>> {
-        let stack = parse_stack(op["item"].as_str().unwrap_or("-"))?;
-        self.mode = if op["creative"].as_bool().unwrap_or(false) {
-            GameMode::Creative
-        } else {
-            GameMode::Survival
-        };
-        self.creative = self.mode == GameMode::Creative;
+        let stack = self.fixture_stack_and_mode(op)?;
         self.player = Some(PlayerMotion::new(
             self.motion,
             horizon_core::geometry::Vec3::new(

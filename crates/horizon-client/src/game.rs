@@ -1651,6 +1651,9 @@ struct Game<'a> {
     hud_batch: HudBatch,
     /// When `hud_batch` was built, and whether this frame may reuse it (game/interface/hud_throttle.rs).
     hud_throttle: hud_throttle::HudThrottle,
+    /// Custom software mouse cursor state on Xbox UWP (never affects the gamepad `+` cursor).
+    #[cfg(target_abi = "uwp")]
+    uwp_cursor: horizon_client::uwp_cursor::UwpMouseCursor,
     /// The hotbar's items as the last HUD build drew them (game/interface/hotbar_memo.rs).
     hotbar_items: hotbar_memo::HotbarItems,
     /// Reusable per-frame HUD layout draw list shared across crosshair/hotbar/health/xp passes.

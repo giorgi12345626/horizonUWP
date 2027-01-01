@@ -799,6 +799,8 @@ impl Game<'_> {
         if self.session_joins.asking() {
             // A controller's pointer belongs over it.
             self.draw_pad_over_hud(&mut hud);
+            #[cfg(target_abi = "uwp")]
+            self.draw_uwp_mouse_cursor(&mut hud);
         }
         self.resolve_inline_profiles(&hud.inline_profiles);
         if let Some((frame, style, logo, line)) = reload {

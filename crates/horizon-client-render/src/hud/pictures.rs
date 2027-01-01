@@ -16,6 +16,28 @@ pub struct Picture {
     pub(super) flags: TextureFlags,
 }
 
+impl Picture {
+    /// Build an in-memory RGBA8 GUI picture for [`HudBatch::custom_picture`].
+    pub fn from_rgba(width: u32, height: u32, pixels: Vec<u8>, linear: bool) -> Arc<Self> {
+        debug_assert_eq!(
+            pixels.len(),
+            width as usize * height as usize * 4,
+            "Picture::from_rgba pixel buffer length must match width * height * 4"
+        );
+        Arc::new(Self {
+            id: next_picture_id(),
+            width,
+            height,
+            pixels,
+            pack_only: false,
+            flags: TextureFlags {
+                blur: linear,
+                clamp: true,
+            },
+        })
+    }
+}
+
 pub(super) struct GpuPicture {
     picture: Arc<Picture>,
     group: wgpu::BindGroup,
@@ -205,6 +227,42 @@ impl HudBatch {
         self.blend_since(start, Blend::Picture(picture.id));
         if !self.pictures.iter().any(|p| p.id == picture.id) {
             self.pictures.push(picture);
+        }
+    }
+
+    /// Draw an arbitrary in-memory RGBA picture at its exact place in the HUD's ordered runs.
+    /// The renderer uploads it once by picture id and recreates the GPU texture after device loss.
+    pub fn custom_picture(
+        &mut self,
+        picture: &Arc<Picture>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        tint: u32,
+    ) {
+        if picture.width == 0 || picture.height == 0 || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let start = self.vertices.len();
+        self.rect_uv(
+            x,
+            y,
+            w,
+            h,
+            Rect {
+                u0: 0.0,
+                v0: 0.0,
+                u1: 1.0,
+                v1: 1.0,
+                w: picture.width,
+                h: picture.height,
+            },
+            tint,
+        );
+        self.blend_since(start, Blend::Picture(picture.id));
+        if !self.pictures.iter().any(|p| p.id == picture.id) {
+            self.pictures.push(Arc::clone(picture));
         }
     }
 

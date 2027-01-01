@@ -819,6 +819,13 @@ impl Game<'_> {
                     self.settings.shader_packs =
                         horizon_client::shader_pack_list::list(&Self::shader_packs_dir());
                 }
+                #[cfg(target_abi = "uwp")]
+                Event::ListMouseCursors => {
+                    self.settings.uwp_cursor_files =
+                        horizon_client::uwp_cursor::list_cursor_files(&Self::game_dir());
+                    self.uwp_cursor.invalidate();
+                    self.sync_uwp_mouse_cursor();
+                }
                 // Saved; the next frame's `shader_pack_inputs` loads the pick.
                 Event::ShaderPack => self.settings.save(&Self::options_path()),
                 Event::OpenShaderOptions => self.open_shader_options(),

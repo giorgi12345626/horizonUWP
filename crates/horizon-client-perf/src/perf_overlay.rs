@@ -212,7 +212,7 @@ impl FrameGraph {
             ("  wait ", wait_s.as_str()),
         ];
         let max_times = [
-            ("max  cpu ", cpu_max_s.as_str()),
+            ("max cpu ", cpu_max_s.as_str()),
             ("  gpu ", gpu_max_s.as_str()),
         ];
         let digit = DIGITS
@@ -240,7 +240,7 @@ impl FrameGraph {
                 .fold(times_width.max(max_times_width), f32::max)
                 + 6.0,
         );
-        let x = batch.width - width - 2.0;
+        let x = (batch.width - width - 2.0).max(2.0);
         let graph = if mode == Overlay::Graph { 42.0 } else { 0.0 };
         batch.fill(
             atlas,

@@ -297,7 +297,7 @@ impl Game<'_> {
         // What is typed, clicked or scrolled in the open chat shows on the next frame. Plain mouse
         // movement waits for the next rebuild: a 1000 Hz mouse would otherwise rebuild every frame.
         if self.screen == Screen::Chat
-            && matches!(
+            && (matches!(
                 event,
                 WindowEvent::KeyboardInput { .. }
                     | WindowEvent::ModifiersChanged(_)
@@ -305,7 +305,8 @@ impl Game<'_> {
                     | WindowEvent::MouseInput { .. }
                     | WindowEvent::MouseWheel { .. }
                     | WindowEvent::Touch(_)
-            )
+            ) || (self.uwp_custom_cursor_active()
+                && matches!(event, WindowEvent::CursorMoved { .. })))
         {
             self.hud_throttle.invalidate();
         }

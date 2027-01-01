@@ -556,6 +556,9 @@ pub enum Event {
     AccessibilityHelp,
     /// The Shader Packs page opened: list `shaderpacks/` into `shader_packs`.
     ListShaderPacks,
+    /// The Mouse Settings page opened on Xbox UWP: list `cursors/*.png` into `uwp_cursor_files`.
+    #[cfg(target_abi = "uwp")]
+    ListMouseCursors,
     /// A shader pack was picked or turned off: save and apply it.
     ShaderPack,
     OpenShaderPackFolder,

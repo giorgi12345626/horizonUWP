@@ -275,6 +275,9 @@ pub struct Settings {
     /// Whether the currently loaded resource packs prevent leaf culling (set by the
     /// game on pack load/reload, not saved). `None` falls back to `!horizon.vanilla_models(...)`.
     pub leaf_culling_support: Option<crate::resource_source::LeafCullingSupport>,
+    /// User `.png` cursor files listed from `LocalState\cursors\` when Mouse Settings opens (UWP).
+    #[cfg(target_abi = "uwp")]
+    pub uwp_cursor_files: Vec<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -364,6 +367,8 @@ impl Default for Settings {
             shader_options: None,
             running_pack: None,
             leaf_culling_support: None,
+            #[cfg(target_abi = "uwp")]
+            uwp_cursor_files: Vec::new(),
         }
     }
 }
@@ -667,6 +672,8 @@ impl Settings {
             shader_options: None,
             running_pack: None,
             leaf_culling_support: None,
+            #[cfg(target_abi = "uwp")]
+            uwp_cursor_files: Vec::new(),
             auto_jump: f.bool("autoJump"),
             language: f.string("lang"),
             force_unicode: f.bool("forceUnicodeFont"),

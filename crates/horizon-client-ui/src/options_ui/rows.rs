@@ -877,7 +877,19 @@ impl OptionsUi {
                 ));
                 self.filter_option_rows(rows)
             }
-            Page::Mouse => pairs(MOUSE_OPTIONS),
+            Page::Mouse => {
+                #[cfg(target_abi = "uwp")]
+                {
+                    let mut opts = MOUSE_OPTIONS.to_vec();
+                    opts.push(Opt::MouseCursor);
+                    opts.push(Opt::MouseCursorSize);
+                    pairs(&opts)
+                }
+                #[cfg(not(target_abi = "uwp"))]
+                {
+                    pairs(MOUSE_OPTIONS)
+                }
+            }
             Page::Chat => pairs(&[
                 Opt::ChatVisibility,
                 Opt::ChatColors,

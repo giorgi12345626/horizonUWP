@@ -403,6 +403,10 @@ impl OptionsUi {
                 if *p == Page::ModBrowser {
                     events.push(Event::BrowseMods);
                 }
+                #[cfg(target_abi = "uwp")]
+                if *p == Page::Mouse {
+                    events.push(Event::ListMouseCursors);
+                }
                 self.push(*p)
             }
             Act::Done => events.extend(self.back(s)),

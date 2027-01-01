@@ -84,6 +84,8 @@ impl Game<'_> {
         self.frame_graph
             .draw(self.settings.horizon.overlay, batch, &self.gui.atlas);
         self.draw_pad_over_hud(batch);
+        #[cfg(target_abi = "uwp")]
+        self.draw_uwp_mouse_cursor(batch);
         #[cfg(target_os = "android")]
         self.draw_touch_controls(size, batch);
         #[cfg(target_os = "ios")]

@@ -131,6 +131,9 @@ impl Game<'_> {
     /// has not turned on, and those are never called.
     fn chat_reusable(&self) -> bool {
         use mod_api::{__private::enabled_listened, HookId};
+        if self.uwp_custom_cursor_active() {
+            return false;
+        }
         self.screen == Screen::Chat
             && ![
                 HookId::ScreenRenderPre,

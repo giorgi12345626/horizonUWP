@@ -518,7 +518,6 @@ impl IFrameworkView_Impl for WinitView_Impl {
             focused,
             visible,
             closed,
-            cursor_visible,
             cursor_grabbed,
             last_cursor_phys,
             window_size,
@@ -531,7 +530,6 @@ impl IFrameworkView_Impl for WinitView_Impl {
                 state.active_el.p.focused.clone(),
                 state.active_el.p.visible.clone(),
                 state.active_el.p.closed.clone(),
-                state.active_el.p.cursor_visible.clone(),
                 state.active_el.p.cursor_grabbed.clone(),
                 state.active_el.p.last_cursor_phys.clone(),
                 state.active_el.p.window_size.clone(),
@@ -828,7 +826,6 @@ impl IFrameworkView_Impl for WinitView_Impl {
         }
         {
             let pending = pending.clone();
-            let cursor_visible = cursor_visible.clone();
             let cursor_grabbed = cursor_grabbed.clone();
             let last_cursor_phys = last_cursor_phys.clone();
             let pressed_buttons = pressed_buttons.clone();
@@ -872,9 +869,7 @@ impl IFrameworkView_Impl for WinitView_Impl {
                         );
                     }
                     if let Ok(mut q) = pending.lock() {
-                        if cursor_visible.load(Ordering::Relaxed)
-                            && !cursor_grabbed.load(Ordering::Relaxed)
-                        {
+                        if !cursor_grabbed.load(Ordering::Relaxed) {
                             if let Some(pos) = pos {
                                 let scale = super::window::current_scale();
                                 let phys_x = pos.X as f64 * scale;

@@ -6,14 +6,17 @@ Native Rust UWP / DirectX 12 port of **Horizon** (Minecraft: Java Edition **26.4
 
 ---
 
-## What Works on Xbox Series X|S (Dev Mode, `v0.2.8.10`)
+## What Works on Xbox Series X|S (Dev Mode, `v0.2.9.0`)
 
+- **Upstream Horizon Sync (`fd3a69f4fb`):** Synced with upstream Horizon (`COMPATIBLE_CORES` WASM transport compatibility for recent mods like `Blockseed 1.0.3`, `Better Ping Display 1.0.6`, and `Zoom 3.1.0`, plus `horizon-pack-browser` and `horizon-client-ui`).
 - **Native DX12 + DXC + HDR10 (PQ) rendering (`wgpu` / `CoreWindow`):**
-  - DirectX 12 swapchain on `CoreWindow` with `ALLOW_TEARING` / VSync, HDR10 (PQ), Horizon's `xbox-release` profile (`opt-level = 3`, thin LTO, `-C target-cpu=znver2`), and Zen 2 4C/8T thread-pool tuning (100+ FPS in standard gameplay, < 1 GiB RAM in vanilla, distant LOD up to 1,000 chunks).
+  - DirectX 12 swapchain on `CoreWindow` with `ALLOW_TEARING` / VSync, HDR10 (PQ), Horizon's `xbox-release` profile (`opt-level = 3`, thin LTO, `-C target-cpu=znver2`), Zen 2 4C/8T thread-pool tuning (100+ FPS in standard gameplay, < 1 GiB RAM in vanilla, distant LOD up to 1,000 chunks), and **CPU / GPU max ms** peak frame-time tracking in the Performance Overlay.
   - **DXC (`dxcompiler.dll` v1.9.2609, DXIL):** Bundled optionally beside `horizon-client.exe` via `-DxcDllPath` in `packaging/uwp/build_appx.ps1` (fetched with `tools/ci/fetch_dxc.py`, never committed to git). `third_party/wgpu-hal` includes a UWP `LoadPackagedLibrary` fallback in `DynLib::new`, and if `dxcompiler.dll` is absent or fails to load, the renderer safely falls back to FXC (`d3dcompiler_47.dll`). Even on a cold DXC cache, DXIL cuts boot time ~2× (~13–14 s vs ~28–29 s on warm FXC) and compiles heavy Java shader packs cleanly.
-  - **Xbox `SraKmd_arden` driver architecture:**
+  - **Xbox `SraKmd_arden` driver &amp; memory architecture:**
+    - Large DX12 textures and `GpuOnly` buffers (`>= 4 MiB`) use dedicated **`CreateCommittedResource`** allocations on UWP instead of `gpu-allocator` suballocation blocks, so freeing heavy targets returns memory immediately to Xbox OS.
+    - Explicit GPU resource release and `gpu_wait` synchronization when disabling **FSR 3.1**, tearing down **OIT**, resizing `PackPost` / `world_post` / swapchain targets, or unloading a shader pack.
     - Native DX12 PSO cache (`ID3D12PipelineState::GetCachedBlob()`) is **disabled** on `#[cfg(target_abi = "uwp")]` because calling `GetCachedBlob()` triggers `DXGI_ERROR_DEVICE_REMOVED (0x887A0005)` on Xbox compute PSOs.
-    - Pre-Naga & HLSL disk shader cache (`LocalState\cache\dx12-shaders.bin`, 64 MiB LRU cap) is active and flushed atomically both at startup and after successful shader pack builds.
+    - Pre-Naga &amp; HLSL disk shader cache (`LocalState\cache\dx12-shaders.bin`, 64 MiB LRU cap) is active and flushed atomically both at startup and after successful shader pack builds.
     - `ID3D12Device::GetDeviceRemovedReason()` is logged automatically on `DXGI_ERROR_DEVICE_REMOVED`, `DXGI_ERROR_DEVICE_RESET`, and `DeviceError::Lost`.
     - Classic Java shader-pack compilation on UWP runs serially (`1` worker) on a **16 MiB** thread stack (`GLSL_PARSE_STACK`) with deferred `ShadowTargets` allocation (after `compile()` and `drop(spare)`) and a live `(done, total)` loading-bar progress indicator.
 - **Native `.hshader` & Java Iris/OptiFine `.zip` Shader Packs:** Drop `.hshader` or Java `.zip` shader packs (including heavy packs like **Solas Shader V3.10**) into `LocalState\shaderpacks\`.
@@ -29,17 +32,19 @@ Native Rust UWP / DirectX 12 port of **Horizon** (Minecraft: Java Edition **26.4
 - **Native Xbox Controller (`Windows.Gaming.Input`):**
   - Direct WGI gamepad polling with active COM-handle tracking, clean disconnect handling, **native 4-motor vibration** (grips + Impulse Triggers via `Gamepad::SetVibration`), virtual `+` menu cursor, and built-in on-screen keyboard (OSK).
   - Synthetic `CoreWindow` `VirtualKey` events (`136..=143 | 195..=218`, `Navigation*` / `Gamepad*`) are filtered in `third_party/winit` so held triggers/buttons, radial menus, OSK input, and HUD prompts never glitch or drop.
-- **USB Keyboard & USB Mouse:**
-  - Uses the single zero-latency native Xbox hardware cursor for mouse (virtual `+` is drawn only for gamepad), raw `MouseDevice` camera deltas with right-stick drift isolation, **5-button chorded mouse state tracking** (simultaneous LMB + RMB with `PointerCaptureLost` and `Deactivated` release), and **coalesced `KeyDown` + `CharacterReceived`** in `winit` UWP so chat/command hotkeys (`T`, `/`) and search boxes never leak stray characters.
+- **USB Keyboard, USB Mouse &amp; Customizable Mouse Cursor:**
+  - Under **Options → Controls → Mouse Settings**, choose between the native zero-latency **Xbox System** hardware cursor, 4 crisp built-in pixel-art PC presets (**PC Arrow**, **Dark Arrow**, **Pixel Arrow**, **Crosshair**), or custom `.png` cursors loaded from `LocalState\cursors\` (rescanning automatically on page open; filenames ending in `_center.png` center the hotspot) with **Small / Normal / Large** physical sizing. Horizon's gamepad virtual `+` cursor remains completely separate and activates automatically when switching back to a controller.
+  - Raw `MouseDevice` camera deltas with right-stick drift isolation, **5-button chorded mouse state tracking** (simultaneous LMB + RMB with `PointerCaptureLost` and `Deactivated` release), click-position sync when the OS cursor is hidden, and **coalesced `KeyDown` + `CharacterReceived`** in `winit` UWP so chat/command hotkeys (`T`, `/`) and search boxes never leak stray characters.
 - **Audio (`cpal` / WASAPI):** UWP-compatible WASAPI playback with strict handle-checking fix (`GetCurrentThread()`).
 - **WASM Mods via Pulley64 (`wasmtime`) + `.cwasm` Disk Cache:**
   - Sandboxed Horizon WebAssembly mods run in `wasmtime`'s `pulley64` bytecode interpreter (`signals_based_traps(false)`, `memory_guard_size(0)` — zero JIT / `PAGE_EXECUTE_READ` violations under AppContainer W^X) with conservative linear memory reservations suited to the 5120 MiB console ceiling.
   - Precompiled Pulley64 modules are cached in `LocalState\.horizon-cache\wasm` (deserialized via anonymous `VirtualAlloc` → `PAGE_READONLY`, avoiding `mmap` and `cap_std` AppContainer errors) and share compiled `libstd.so` across groups (~220 ms warm load for 3 mods).
   - AppContainer-safe filesystem paths (`std::fs` without `cap_std::Dir` / `fs::canonicalize` `os error 5` failures) across mod configs, world upgrader, and replays.
   - `horizon-wasm-std.wasm` is loaded either from beside `horizon-client.exe` (bundled via `-WasmStdPath`) or from `LocalState\horizon-wasm-std.wasm`.
-- **In-Game Horizon Mod Browser & Modrinth Resource Packs:**
+- **In-Game Mods Screen, Horizon Mod Browser &amp; Modrinth Resource Packs:**
+  - **Options → Mods:** Full **Enable / Disable** and two-step **Delete** controls for user-installed and manually uploaded `.hmod` mods in `LocalState\horizon-mods\` (mouse and controller supported).
   - **Options → Mods → Browse mods:** Fetches and verifies Horizon's Ed25519-signed registry metadata and `index.json` directly over `ureq` (`rustls` + `ring` + `webpki-roots` + Happy Eyeballs `InterleavedResolver`), caching in `LocalState\mod-browser\v2\`. Compatible content mods, Pulley64 WASM mods (with non-native dependencies), and Horizon resource packs can be installed and removed without a desktop launcher.
-  - **Options → Resource Packs → Browse Modrinth:** Search, filter, scroll with controller, and install Minecraft 26.4.1 resource packs straight into `LocalState\resourcepacks\`.
+  - **Options → Resource Packs → Browse Modrinth:** Search, filter, scroll with controller, and install Minecraft 26.4.1 resource packs straight into `LocalState\resourcepacks\` (powered by `horizon-pack-browser`).
 
 ---
 
@@ -66,7 +71,8 @@ Accessible via **Xbox Device Portal → File explorer → `LocalAppData` → `<P
 | `LocalState\shaderpacks\` | Native `.hshader` and Java Iris/OptiFine `.zip` shader packs |
 | `LocalState\resourcepacks\` | Java resource packs (manual uploads and Modrinth downloads) |
 | `LocalState\config\` | Mod and client configuration files |
-| `LocalState\horizon-mods\` | Installed Horizon content and WASM mods |
+| `LocalState\horizon-mods\` | Installed Horizon content and WASM mods (manageable directly from the Mods screen) |
+| `LocalState\cursors\` | Custom `.png` mouse cursors selectable in Mouse Settings (`*_center.png` centers hotspot) |
 | `LocalState\msa_client_id.txt` | Optional user-supplied Azure Application (client) ID for Microsoft sign-in |
 | `LocalState\account_cache.json` | Cached Microsoft OAuth session tokens |
 
@@ -123,14 +129,14 @@ cargo +nightly check -Z build-std=std,panic_abort `
 `packaging/uwp/build_appx.ps1` uses a neutral default identity (`HorizonRust.XboxDevMode` / `CN=HorizonDev`), compiles `horizon-client.exe` with the `xbox-release` profile (`-C target-cpu=znver2`), stages `packaging/uwp/Assets/` (both `scale-100` and Xbox `scale-200` dashboard tiles & splash screen) with a unified `resources.pri`, packs `target\uwp-out\HorizonUWP_<Version>_x64.appx`, and signs it with a local self-signed dev certificate:
 
 ```powershell
-.\packaging\uwp\build_appx.ps1 -Version "0.2.8.10"
+.\packaging\uwp\build_appx.ps1 -Version "0.2.9.0"
 ```
 
 Optionally bundle `horizon-facts-26.4.1.zip` (for one-click offline-facts resource setup), `horizon-wasm-std.wasm` (for Pulley64 WASM mods), and/or `dxcompiler.dll` (for DXC/DXIL shader compilation):
 
 ```powershell
 .\packaging\uwp\build_appx.ps1 `
-  -Version "0.2.8.10" `
+  -Version "0.2.9.0" `
   -FactsZipPath "<PATH_TO_FACTS_ZIP>" `
   -WasmStdPath "<PATH_TO_WASM_STD>" `
   -DxcDllPath "<PATH_TO_DXC_DLL>"
@@ -158,7 +164,7 @@ On Xbox Series X|S, **USB mouse input** in UWP Game mode can depend on your pack
   -PackageName "<PACKAGE_NAME>" `
   -Publisher "CN=<PUBLISHER>" `
   -DisplayName "Horizon Xbox" `
-  -Version "0.2.8.10" `
+  -Version "0.2.9.0" `
   -PfxPath "<PATH_TO_PFX>" `
   -PfxPassword "<PFX_PASSWORD>" `
   -FactsZipPath "<PATH_TO_FACTS_ZIP>" `

@@ -384,7 +384,7 @@ impl Game<'_> {
         }
         if !self.internal_grab() {
             self.apply_native_cursor(window);
-            window.set_cursor_visible(!self.captured);
+            window.set_cursor_visible(self.want_os_cursor_visible(true));
         }
     }
     /// `GLFW.glfwSetCursorPos` from a mod's screen (`ClientHost::set_pointer`; Create's
@@ -675,7 +675,7 @@ impl Game<'_> {
             };
             self.captured = self.capture_mode.is_some();
             self.apply_native_cursor(window);
-            window.set_cursor_visible(!self.captured);
+            window.set_cursor_visible(self.want_os_cursor_visible(true));
         }
     }
     /// `GuiGraphicsExtractor.applyCursor` -> `Window.selectCursor` at the end

@@ -282,6 +282,8 @@ impl Game<'_> {
             let _ = self.audio.set_device(&self.settings.sound_device);
         }
         self.apply_ui_settings();
+        #[cfg(target_abi = "uwp")]
+        self.sync_uwp_mouse_cursor();
     }
 
     /// The sprite layers a shader pack draws in the translucent pass: every section is meshed

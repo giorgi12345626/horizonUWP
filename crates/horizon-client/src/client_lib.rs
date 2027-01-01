@@ -219,6 +219,8 @@ pub mod toasts;
 pub mod ui_theme;
 pub mod uwp_auth;
 #[cfg(target_abi = "uwp")]
+pub mod uwp_cursor;
+#[cfg(target_abi = "uwp")]
 pub mod uwp_resources;
 pub mod vanillagen;
 pub mod voxel_occlusion;

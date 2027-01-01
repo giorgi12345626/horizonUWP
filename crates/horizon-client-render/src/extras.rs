@@ -253,6 +253,10 @@ pub struct Extras {
     /// runs backwards (`macos_shift_hotbar_scroll::adjusted_wheel`). Off by default, the scroll is
     /// vanilla's.
     pub macos_shift_hotbar_scroll_fix: bool,
+    /// Xbox UWP mouse cursor selection (`uwpMouseCursor`, empty = Xbox System hardware cursor).
+    pub mouse_cursor: String,
+    /// Xbox UWP custom mouse cursor size (`uwpMouseCursorSize`: 0 = Small, 1 = Normal, 2 = Large).
+    pub mouse_cursor_size: u8,
     /// The PvP & HUD page's options (`pvp`).
     pub pvp: crate::pvp::Pvp,
 }
@@ -307,6 +311,8 @@ impl Default for Extras {
             music_page: false,
             three_d_skin_layers: false,
             macos_shift_hotbar_scroll_fix: false,
+            mouse_cursor: String::new(),
+            mouse_cursor_size: 1,
             pvp: Default::default(),
         }
     }
@@ -336,6 +342,13 @@ fn read_bounded(path: &Path) -> Option<String> {
 }
 fn bool_text(v: bool) -> &'static str {
     if v { "true" } else { "false" }
+}
+fn sanitize_single_line(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 impl Extras {
     /// The settings official mod `mod_id` took over (`MOVED_KEYS`), from this file's `text`:
@@ -501,6 +514,14 @@ impl Extras {
                 "macosShiftHotbarScrollFix" => {
                     e.macos_shift_hotbar_scroll_fix = flag(e.macos_shift_hotbar_scroll_fix)
                 }
+                "uwpMouseCursor" => {
+                    e.mouse_cursor = sanitize_single_line(untrimmed);
+                }
+                "uwpMouseCursorSize" => {
+                    if let Ok(v) = value.parse::<u8>() {
+                        e.mouse_cursor_size = v.min(2);
+                    }
+                }
                 key => {
                     e.pvp.parse_line(key, value);
                 }
@@ -576,6 +597,14 @@ impl Extras {
         text.push_str(&format!("{FULLBRIGHT_KEY}:{}\n", self.fullbright_key));
         text.push_str(&format!("shaderPackKey:{}\n", self.shader_pack_key));
         text.push_str(&format!("lastShaderPack:{}\n", self.last_shader_pack));
+        text.push_str(&format!(
+            "uwpMouseCursor:{}\n",
+            sanitize_single_line(&self.mouse_cursor)
+        ));
+        text.push_str(&format!(
+            "uwpMouseCursorSize:{}\n",
+            self.mouse_cursor_size.min(2)
+        ));
         self.pvp.serialize(&mut text);
         text
     }

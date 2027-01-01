@@ -12,6 +12,10 @@ pub enum Opt {
     InvertX,
     InvertY,
     AllowCursorChanges,
+    #[cfg(target_abi = "uwp")]
+    MouseCursor,
+    #[cfg(target_abi = "uwp")]
+    MouseCursorSize,
     Volume(usize),
     /// Setting `.1` of the native mod in row `.0` of Options > Mods, a range on a slider.
     ModSetting(u16, u16),
@@ -227,6 +231,10 @@ impl Opt {
             Opt::InvertY => "options.invertMouseY",
             Opt::DiscreteScroll => "options.discrete_mouse_scroll",
             Opt::AllowCursorChanges => "options.allowCursorChanges",
+            #[cfg(target_abi = "uwp")]
+            Opt::MouseCursor => "horizon.options.mouse_cursor",
+            #[cfg(target_abi = "uwp")]
+            Opt::MouseCursorSize => "horizon.options.mouse_cursor_size",
             Opt::Volume(_) => "soundCategory.master",
             Opt::ModSetting(..) => "horizon.mods.settings",
             Opt::SoundDevice => "options.audioDevice",
@@ -818,6 +826,31 @@ impl Opt {
             Opt::InvertY => on_off(s.invert_y),
             Opt::DiscreteScroll => on_off(s.discrete_scroll),
             Opt::AllowCursorChanges => on_off(s.allow_cursor_changes),
+            #[cfg(target_abi = "uwp")]
+            Opt::MouseCursor => match s.extras.mouse_cursor.as_str() {
+                "" => tr("horizon.options.mouse_cursor.system"),
+                "builtin:pc_arrow" => tr("horizon.options.mouse_cursor.pc_arrow"),
+                "builtin:dark_arrow" => tr("horizon.options.mouse_cursor.dark_arrow"),
+                "builtin:pixel_arrow" => tr("horizon.options.mouse_cursor.pixel_arrow"),
+                "builtin:crosshair" => tr("horizon.options.mouse_cursor.crosshair"),
+                other => {
+                    let name = other.strip_prefix("file:").unwrap_or(other);
+                    let stem = if name.len() > 4
+                        && name[name.len() - 4..].eq_ignore_ascii_case(".png")
+                    {
+                        &name[..name.len() - 4]
+                    } else {
+                        name
+                    };
+                    Text::literal(stem)
+                }
+            },
+            #[cfg(target_abi = "uwp")]
+            Opt::MouseCursorSize => tr([
+                "horizon.options.mouse_cursor_size.small",
+                "horizon.options.mouse_cursor_size.normal",
+                "horizon.options.mouse_cursor_size.large",
+            ][usize::from(s.extras.mouse_cursor_size.min(2))]),
             Opt::ViewBobbing => on_off(s.view_bobbing),
             Opt::Vsync => on_off(s.vsync),
             Opt::Fullscreen => on_off(s.fullscreen),
@@ -1137,6 +1170,30 @@ impl Opt {
             Opt::InvertY => s.invert_y = !s.invert_y,
             Opt::DiscreteScroll => s.discrete_scroll = !s.discrete_scroll,
             Opt::AllowCursorChanges => s.allow_cursor_changes = !s.allow_cursor_changes,
+            #[cfg(target_abi = "uwp")]
+            Opt::MouseCursor => {
+                let mut choices = Vec::with_capacity(5 + s.uwp_cursor_files.len());
+                choices.push(String::new());
+                choices.push("builtin:pc_arrow".to_owned());
+                choices.push("builtin:dark_arrow".to_owned());
+                choices.push("builtin:pixel_arrow".to_owned());
+                choices.push("builtin:crosshair".to_owned());
+                for file in &s.uwp_cursor_files {
+                    choices.push(format!("file:{file}"));
+                }
+                let len = choices.len();
+                let next_idx = match choices.iter().position(|c| c == &s.extras.mouse_cursor) {
+                    Some(i) if back => (i + len - 1) % len,
+                    Some(i) => (i + 1) % len,
+                    None if back => len - 1,
+                    None => 0,
+                };
+                s.extras.mouse_cursor = choices.swap_remove(next_idx);
+            }
+            #[cfg(target_abi = "uwp")]
+            Opt::MouseCursorSize => {
+                s.extras.mouse_cursor_size = next(s.extras.mouse_cursor_size.min(2), 3);
+            }
             Opt::ViewBobbing => s.view_bobbing = !s.view_bobbing,
             Opt::Vsync => s.vsync = !s.vsync,
             Opt::Fullscreen => s.fullscreen = !s.fullscreen,

@@ -2251,11 +2251,61 @@ impl Game<'_> {
         }
     }
 
+    /// Whether a custom UWP software mouse cursor is validly loaded and replacing the OS pointer.
+    #[inline]
+    pub(super) fn uwp_custom_cursor_active(&self) -> bool {
+        #[cfg(target_abi = "uwp")]
+        {
+            self.uwp_cursor.is_active()
+        }
+        #[cfg(not(target_abi = "uwp"))]
+        {
+            false
+        }
+    }
+
+    /// Unified rule for `window.set_cursor_visible(...)`: whenever a custom UWP mouse cursor is
+    /// active, the Xbox OS hardware cursor stays hidden; when `Xbox System` (or fallback) is active,
+    /// native visibility behaves identically to desktop.
+    #[inline]
+    pub(super) fn want_os_cursor_visible(&self, pad_allows: bool) -> bool {
+        pad_allows && !self.captured && !self.uwp_custom_cursor_active()
+    }
+
+    #[cfg(target_abi = "uwp")]
+    pub(super) fn sync_uwp_mouse_cursor(&mut self) {
+        self.uwp_cursor
+            .sync(&Self::game_dir(), &self.settings.extras.mouse_cursor);
+        if self.keyboard_mouse
+            && !self.internal_grab()
+            && let Some(window) = &self.window
+        {
+            window.set_cursor_visible(self.want_os_cursor_visible(!self.pad.menu.os_hidden));
+        }
+    }
+
+    /// Draw the custom UWP mouse cursor on the topmost 2D UI layer strictly when mouse is active
+    /// (never during gameplay capture, gamepad navigation, keyboard-menu focus, or OSK).
+    #[cfg(target_abi = "uwp")]
+    pub(super) fn draw_uwp_mouse_cursor(&self, batch: &mut HudBatch) {
+        if !self.captured
+            && !self.pad.in_use
+            && !self.pad.menu.keyboard
+            && self.keyboard_mouse
+            && self.pad.menu.osk.is_none()
+        {
+            self.uwp_cursor.draw(
+                batch,
+                self.cursor.pixel(),
+                self.settings.extras.mouse_cursor_size,
+            );
+        }
+    }
+
     pub(super) fn os_pointer_visible(&self) -> bool {
         self.window.is_some()
             && (!self.options.offscreen || self.split_window)
-            && !self.captured
-            && !self.pad.menu.os_hidden
+            && self.want_os_cursor_visible(!self.pad.menu.os_hidden)
     }
 
     fn pad_show_os_pointer(&mut self, show: bool) {
@@ -2271,7 +2321,7 @@ impl Game<'_> {
         }
         if let Some(window) = &self.window {
             self.apply_native_cursor(window);
-            window.set_cursor_visible(show && !self.captured);
+            window.set_cursor_visible(self.want_os_cursor_visible(show));
         }
     }
 

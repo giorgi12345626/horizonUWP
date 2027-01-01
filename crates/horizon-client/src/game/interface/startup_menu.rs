@@ -24,6 +24,10 @@ pub(super) struct StartupMenu {
     source: Option<horizon_assets::resource_source::ResourceSource>,
     cursor: GuiPointer,
     pointer: (f64, f64),
+    #[cfg(target_abi = "uwp")]
+    uwp_cursor: horizon_client::uwp_cursor::UwpMouseCursor,
+    #[cfg(target_abi = "uwp")]
+    mouse_moved: bool,
     modifiers: ModifiersState,
     physical_keys: HashSet<KeyCode>,
     dragging: bool,
@@ -224,6 +228,10 @@ impl StartupMenu {
             game.sync_native_switches();
         }
         game.ui.options.mods_restart_required |= self.options.mods_restart_required;
+        #[cfg(target_abi = "uwp")]
+        {
+            game.uwp_cursor = std::mem::take(&mut self.uwp_cursor);
+        }
         game.cursor = self.cursor;
         game.modifiers = self.modifiers;
         game.physical_keys = std::mem::take(&mut self.physical_keys);
@@ -731,6 +739,15 @@ impl Loading {
             );
         }
         self.update_menu_cursor();
+        #[cfg(target_abi = "uwp")]
+        {
+            self.menu
+                .uwp_cursor
+                .sync(&Game::game_dir(), &self.settings.extras.mouse_cursor);
+            if let Some(window) = &self.window {
+                window.set_cursor_visible(!self.menu.uwp_cursor.is_active());
+            }
+        }
     }
 
     fn update_menu_cursor(&mut self) {
@@ -977,6 +994,13 @@ impl Loading {
                     }
                     self.settings.shader_packs =
                         horizon_client::shader_pack_list::list(&Game::shader_packs_dir());
+                }
+                #[cfg(target_abi = "uwp")]
+                Event::ListMouseCursors => {
+                    self.settings.uwp_cursor_files =
+                        horizon_client::uwp_cursor::list_cursor_files(&Game::game_dir());
+                    self.menu.uwp_cursor.invalidate();
+                    self.apply_menu_settings();
                 }
                 Event::ShaderPack => self.save_menu_settings(),
                 Event::OpenShaderOptions => {
@@ -1508,6 +1532,10 @@ impl Loading {
                 if self.menu.win.is_some() => {}
             WindowEvent::CursorMoved { position, .. } => {
                 self.menu.pointer = (position.x, position.y);
+                #[cfg(target_abi = "uwp")]
+                {
+                    self.menu.mouse_moved = true;
+                }
                 self.update_menu_cursor();
                 if self.menu.options_open && self.menu.dragging {
                     self.menu_options_click(true, false);
@@ -1808,6 +1836,19 @@ impl Loading {
             && self.menu.win.is_none()
         {
             key_focus::draw_outline(&gui.atlas, batch, focus);
+        }
+        #[cfg(target_abi = "uwp")]
+        if self.menu.mouse_moved
+            && self.menu.narration.input_type()
+                == horizon_client::screen_narrator::InputType::Mouse
+            && self.menu.pending.is_none()
+            && self.menu.win.is_none()
+        {
+            self.menu.uwp_cursor.draw(
+                batch,
+                self.menu.cursor.pixel(),
+                self.settings.extras.mouse_cursor_size,
+            );
         }
         // No ClientHost exists while resources load. Toast candidates are
         // admitted on handoff to Game, before their first animation or sound.
